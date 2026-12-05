@@ -36,7 +36,9 @@ export * from './message.js';
 export * from './mt535parser.js';
 export * from './mt940parser.js';
 export {
+	buildCollectivePain001,
 	buildPain001,
+	type CollectivePain001Options,
 	type CreditTransfer,
 	PAIN_001_001_03,
 	PAIN_001_001_09,

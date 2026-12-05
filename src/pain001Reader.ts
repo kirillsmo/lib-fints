@@ -120,7 +120,20 @@ export function readPain001(xml: string): Pain001Message {
 		),
 		transactions,
 		instant: text(node(node(block.PmtTpInf)?.LclInstrm)?.Cd) === 'INST',
+		batchBooking: booleanOf(text(block.BtchBookg)),
 	};
+}
+
+function booleanOf(value: string | undefined): boolean | undefined {
+	if (value === undefined) {
+		return undefined;
+	}
+
+	if (value !== 'true' && value !== 'false') {
+		throw new SepaValidationError('BtchBookg', 'BtchBookg must be true or false');
+	}
+
+	return value === 'true';
 }
 
 function amountOf(value: unknown): string {

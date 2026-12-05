@@ -155,6 +155,8 @@ export type Pain001Message = {
 	transactions: Pain001Transaction[];
 	/** Whether the document asks for an instant payment (LclInstrm INST) */
 	instant?: boolean;
+	/** BtchBookg: whether the bank books the transfers as one line; absent when not given */
+	batchBooking?: boolean;
 };
 
 /**
@@ -283,29 +285,109 @@ export function buildPain001(
 	descriptor: string = PAIN_001_001_09,
 	now: Date = new Date(),
 ): Pain001Message {
-	if (!SUPPORTED_FORMATS.includes(descriptor)) {
-		throw new SepaValidationError('descriptor', 'the pain.001 format is not supported');
-	}
-
 	if (!transfer || typeof transfer !== 'object') {
 		throw new SepaValidationError('transfer', 'transfer must be provided');
+	}
+
+	return buildDocument(debtor, [transfer], descriptor, {}, now);
+}
+
+/**
+ * How the transfers of a collective pain.001 go
+ * @property batchBooking whether the bank books them as one line (BtchBookg); left to the
+ * bank when omitted
+ */
+export type CollectivePain001Options = {
+	batchBooking?: boolean;
+};
+
+/**
+ * Builds a pain.001 document with several SEPA credit transfers in one payment information
+ * block, executed as soon as possible, for a collective order (HKCCM). Each transfer needs
+ * an end-to-end reference of its own: the payee check reports each by it.
+ * @param debtor the account the money comes from
+ * @param transfers the transfers, at least one; their debtorName is not read
+ * @param descriptor the schema to write, see selectPain001Format
+ * @param options batch booking
+ * @param now the creation time written into the group header
+ * @throws SepaValidationError when a value cannot go into the document as given, or two
+ * transfers share an end-to-end reference
+ */
+export function buildCollectivePain001(
+	debtor: Pain001Debtor,
+	transfers: CreditTransfer[],
+	descriptor: string = PAIN_001_001_09,
+	options: CollectivePain001Options = {},
+	now: Date = new Date(),
+): Pain001Message {
+	if (!Array.isArray(transfers) || transfers.length === 0) {
+		throw new SepaValidationError('transfers', 'at least one transfer must be provided');
+	}
+
+	for (const [index, transfer] of transfers.entries()) {
+		if (!transfer || typeof transfer !== 'object') {
+			throw new SepaValidationError(`transfers[${index}]`, 'transfer must be provided');
+		}
+
+		if (transfer.endToEndId === undefined || transfer.endToEndId === '') {
+			throw new SepaValidationError(
+				`transfers[${index}].endToEndId`,
+				'every transfer of a collective order needs its own end-to-end reference',
+			);
+		}
+	}
+
+	const ids = transfers.map((transfer) => transfer.endToEndId);
+
+	if (new Set(ids).size !== ids.length) {
+		throw new SepaValidationError('endToEndId', 'the end-to-end references must differ');
+	}
+
+	return buildDocument(debtor, transfers, descriptor, options, now);
+}
+
+type DocumentOptions = CollectivePain001Options;
+
+function buildDocument(
+	debtor: Pain001Debtor,
+	transfers: CreditTransfer[],
+	descriptor: string,
+	options: DocumentOptions,
+	now: Date,
+): Pain001Message {
+	if (!SUPPORTED_FORMATS.includes(descriptor)) {
+		throw new SepaValidationError('descriptor', 'the pain.001 format is not supported');
 	}
 
 	const debtorName = checkText(debtor.name, 'debtorName', 70);
 	const debtorIban = normalizeIban(debtor.iban, 'debtor iban');
 	const debtorBic = debtor.bic ? normalizeBic(debtor.bic, 'debtor bic', descriptor) : undefined;
-	const name = checkText(transfer.name, 'name', 70);
-	const iban = normalizeIban(transfer.iban);
-	const bic = transfer.bic ? normalizeBic(transfer.bic, 'bic', descriptor) : undefined;
-	const amount = formatAmount(transfer.amount);
-	const purpose =
-		transfer.purpose === undefined || transfer.purpose === ''
-			? undefined
-			: checkText(transfer.purpose, 'purpose', 140);
-	const endToEndId =
-		transfer.endToEndId === undefined || transfer.endToEndId === ''
-			? 'NOTPROVIDED'
-			: checkReference(transfer.endToEndId, 'endToEndId');
+	// A single transfer keeps the field names the caller knows; several name their index
+	const at = (field: string, index: number) =>
+		transfers.length === 1 ? field : `transfers[${index}].${field}`;
+	const checked = transfers.map((transfer, index) => ({
+		name: checkText(transfer.name, at('name', index), 70),
+		iban: normalizeIban(transfer.iban, at('iban', index)),
+		bic: transfer.bic ? normalizeBic(transfer.bic, at('bic', index), descriptor) : undefined,
+		amount: formatAmount(transfer.amount, at('amount', index)),
+		purpose:
+			transfer.purpose === undefined || transfer.purpose === ''
+				? undefined
+				: checkText(transfer.purpose, at('purpose', index), 140),
+		endToEndId:
+			transfer.endToEndId === undefined || transfer.endToEndId === ''
+				? 'NOTPROVIDED'
+				: checkReference(transfer.endToEndId, at('endToEndId', index)),
+	}));
+	const cents = checked.reduce(
+		(sum, transfer) => sum + Math.round(Number(transfer.amount) * 100),
+		0,
+	);
+	const controlSum = (cents / 100).toFixed(2);
+
+	if (cents > Math.round(MAX_AMOUNT * 100)) {
+		throw new SepaValidationError('amount', `the sum must not exceed ${MAX_AMOUNT} EUR`);
+	}
 
 	const messageId = randomBytes(16).toString('hex');
 	const paymentInfoId = randomBytes(16).toString('hex');
@@ -315,6 +397,7 @@ export function buildPain001(
 		agentBic
 			? `<FinInstnId><${bicTag}>${agentBic}</${bicTag}></FinInstnId>`
 			: '<FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId>';
+	const count = checked.length;
 
 	const xml =
 		'<?xml version="1.0" encoding="UTF-8"?>' +
@@ -323,15 +406,16 @@ export function buildPain001(
 		'<GrpHdr>' +
 		`<MsgId>${messageId}</MsgId>` +
 		`<CreDtTm>${formatDateTime(now)}</CreDtTm>` +
-		'<NbOfTxs>1</NbOfTxs>' +
-		`<CtrlSum>${amount}</CtrlSum>` +
+		`<NbOfTxs>${count}</NbOfTxs>` +
+		`<CtrlSum>${controlSum}</CtrlSum>` +
 		`<InitgPty><Nm>${escapeXml(debtorName)}</Nm></InitgPty>` +
 		'</GrpHdr>' +
 		'<PmtInf>' +
 		`<PmtInfId>${paymentInfoId}</PmtInfId>` +
 		'<PmtMtd>TRF</PmtMtd>' +
-		'<NbOfTxs>1</NbOfTxs>' +
-		`<CtrlSum>${amount}</CtrlSum>` +
+		(options.batchBooking === undefined ? '' : `<BtchBookg>${options.batchBooking}</BtchBookg>`) +
+		`<NbOfTxs>${count}</NbOfTxs>` +
+		`<CtrlSum>${controlSum}</CtrlSum>` +
 		'<PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl></PmtTpInf>' +
 		(isV09
 			? `<ReqdExctnDt><Dt>${EXECUTE_IMMEDIATELY}</Dt></ReqdExctnDt>`
@@ -340,32 +424,46 @@ export function buildPain001(
 		`<DbtrAcct><Id><IBAN>${debtorIban}</IBAN></Id></DbtrAcct>` +
 		`<DbtrAgt>${agent(debtorBic)}</DbtrAgt>` +
 		'<ChrgBr>SLEV</ChrgBr>' +
-		'<CdtTrfTxInf>' +
-		`<PmtId><EndToEndId>${escapeXml(endToEndId)}</EndToEndId></PmtId>` +
-		`<Amt><InstdAmt Ccy="EUR">${amount}</InstdAmt></Amt>` +
-		// The creditor agent only when a BIC is given: within the EEA the IBAN is enough,
-		// and an empty or NOTPROVIDED agent is not allowed in this position.
-		(bic ? `<CdtrAgt>${agent(bic)}</CdtrAgt>` : '') +
-		`<Cdtr><Nm>${escapeXml(name)}</Nm></Cdtr>` +
-		`<CdtrAcct><Id><IBAN>${iban}</IBAN></Id></CdtrAcct>` +
-		(purpose ? `<RmtInf><Ustrd>${escapeXml(purpose)}</Ustrd></RmtInf>` : '') +
-		'</CdtTrfTxInf>' +
+		checked
+			.map(
+				(transfer) =>
+					'<CdtTrfTxInf>' +
+					`<PmtId><EndToEndId>${escapeXml(transfer.endToEndId)}</EndToEndId></PmtId>` +
+					`<Amt><InstdAmt Ccy="EUR">${transfer.amount}</InstdAmt></Amt>` +
+					// The creditor agent only when a BIC is given: within the EEA the IBAN is enough,
+					// and an empty or NOTPROVIDED agent is not allowed in this position.
+					(transfer.bic ? `<CdtrAgt>${agent(transfer.bic)}</CdtrAgt>` : '') +
+					`<Cdtr><Nm>${escapeXml(transfer.name)}</Nm></Cdtr>` +
+					`<CdtrAcct><Id><IBAN>${transfer.iban}</IBAN></Id></CdtrAcct>` +
+					(transfer.purpose
+						? `<RmtInf><Ustrd>${escapeXml(transfer.purpose)}</Ustrd></RmtInf>`
+						: '') +
+					'</CdtTrfTxInf>',
+			)
+			.join('') +
 		'</PmtInf>' +
 		'</CstmrCdtTrfInitn>' +
 		'</Document>';
 
+	const [first] = checked;
 	return {
 		descriptor,
 		xml,
 		bytes: Buffer.from(xml, 'utf8').toString('latin1'),
 		messageId,
 		paymentInfoId,
-		controlSum: amount,
-		endToEndId,
-		creditorIban: iban,
-		creditorName: name,
+		controlSum,
+		endToEndId: first.endToEndId,
+		creditorIban: first.iban,
+		creditorName: first.name,
 		debtorIban,
-		transactions: [{ endToEndId, amount, creditorName: name, creditorIban: iban }],
+		transactions: checked.map((transfer) => ({
+			endToEndId: transfer.endToEndId,
+			amount: transfer.amount,
+			creditorName: transfer.name,
+			creditorIban: transfer.iban,
+		})),
+		batchBooking: options.batchBooking,
 	};
 }
 
@@ -444,21 +542,21 @@ function checkWhitespace(value: string, field: string) {
 	}
 }
 
-function formatAmount(amount: number): string {
+function formatAmount(amount: number, field = 'amount'): string {
 	if (typeof amount !== 'number' || !Number.isFinite(amount)) {
-		throw new SepaValidationError('amount', 'amount must be a finite number');
+		throw new SepaValidationError(field, `${field} must be a finite number`);
 	}
 
 	if (amount <= 0) {
-		throw new SepaValidationError('amount', 'amount must be positive');
+		throw new SepaValidationError(field, `${field} must be positive`);
 	}
 
 	if (amount > MAX_AMOUNT) {
-		throw new SepaValidationError('amount', `amount must not exceed ${MAX_AMOUNT} EUR`);
+		throw new SepaValidationError(field, `${field} must not exceed ${MAX_AMOUNT} EUR`);
 	}
 
 	if (Math.round(amount * 100) / 100 !== amount) {
-		throw new SepaValidationError('amount', 'amount must not have more than two decimal places');
+		throw new SepaValidationError(field, `${field} must not have more than two decimal places`);
 	}
 
 	return amount.toFixed(2);

@@ -219,13 +219,14 @@ describe('FinTSClient SEPA credit transfer safety', () => {
 			bank.responses.push(
 				initOk(),
 				answer(WARNINGS, hirms(3, MORE), hivppPending()),
-				// 0020 to the HKTAN of the poll, segment 4
-				answer(OK, hirms(4, EXECUTED), hirms(3, CHECK_RESULT), hivppSingle('RVNM')),
+				// 0020 to the poll's HKVPP, as an Atruvia bank answers it (observed 2026-12-03)
+				answer(OK, hirms(3, EXECUTED, CHECK_RESULT), hivppSingle('RVNM')),
 			);
 
 			const response = await client.transfer(ACCOUNT, TRANSFER);
 
-			expect(sentOrders()[2]).toEqual(['HKVPP', 'HKTAN']);
+			// No HKTAN with the poll, although the BPD require one for HKVPP
+			expect(sentOrders()[2]).toEqual(['HKVPP']);
 			expect(response).toMatchObject({
 				success: true,
 				requiresVopConfirmation: true,

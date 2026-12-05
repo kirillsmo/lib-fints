@@ -627,7 +627,8 @@ export class VopAuthorizationInteraction extends TransferOrderInteraction {
  * bank sends both, Atruvia answers 9210 to either alone, as reported in python-fints
  * PR #223).
  *
- * The dialog adds HKTAN only if the bank's parameters require a TAN for HKVPP itself.
+ * Never with HKTAN, whatever the bank's parameters say about HKVPP: a poll with an HKTAN
+ * naming HKVPP was refused (9050, 9370) at an Atruvia bank, observed 2026-12-03.
  */
 export class VopPollInteraction extends TransferOrderInteraction {
 	constructor(order: CreditTransferOrder) {
@@ -636,6 +637,10 @@ export class VopPollInteraction extends TransferOrderInteraction {
 
 	protected createSegments(_config: FinTSConfig): Segment[] {
 		return [this.order.createHkvpp()];
+	}
+
+	override needsTanSegment(_tanRequired: boolean): boolean {
+		return false;
 	}
 
 	protected evaluate(message: Message, base: ClientResponse): Proposal {

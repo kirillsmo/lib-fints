@@ -161,7 +161,18 @@ export function selectPain001Format(supportedSepaFormats?: string[]): string | u
 		return PAIN_001_001_09;
 	}
 
-	return SUPPORTED_FORMATS.find((format) => formats.includes(format));
+	return SUPPORTED_FORMATS.find((format) => formats.some((listed) => listsFormat(listed, format)));
+}
+
+/**
+ * Whether a format the bank lists in HISPAS is the given schema, in whatever spelling:
+ * the URN, or the DK's `sepade:xsd:pain.001.001.09.xsd` (listed so by an Atruvia bank,
+ * observed 2026-12-03). The order itself always names the URN: in the listed spelling
+ * that bank refused it (9050).
+ */
+export function listsFormat(listed: string, format: string): boolean {
+	const name = format.slice(format.lastIndexOf(':') + 1);
+	return new RegExp(`(^|[:.\\s])${name.replace(/\./g, '\\.')}(?![\\d_])`).test(listed);
 }
 
 /**

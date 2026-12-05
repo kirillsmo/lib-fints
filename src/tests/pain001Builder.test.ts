@@ -70,6 +70,23 @@ describe('selectPain001Format', () => {
 		expect(selectPain001Format(['urn:iso:std:iso:20022:tech:xsd:pain.001.001.12'])).toBeUndefined();
 	});
 
+	it('recognises the sepade:xsd spelling an Atruvia bank lists (observed 2026-12-03)', () => {
+		const listed = ['03', '03_GBIC_2', '03_GBIC_3', '09', '09_GBIC_4', '09_GBIC_5'].map(
+			(version) => `sepade:xsd:pain.001.001.${version}.xsd`,
+		);
+
+		expect(selectPain001Format(listed)).toBe(PAIN_001_001_09);
+		expect(selectPain001Format(listed.slice(0, 3))).toBe(PAIN_001_001_03);
+		expect(selectPain001Format(['sepade.pain.001.001.09.xsd'])).toBe(PAIN_001_001_09);
+	});
+
+	it('does not take a GBIC variant or a longer version number for the schema', () => {
+		expect(selectPain001Format(['sepade:xsd:pain.001.001.09_GBIC_4.xsd'])).toBeUndefined();
+		expect(
+			selectPain001Format(['urn:iso:std:iso:20022:tech:xsd:pain.001.001.091']),
+		).toBeUndefined();
+	});
+
 	it('uses pain.001.001.09 when the bank lists no formats', () => {
 		expect(selectPain001Format(undefined)).toBe(PAIN_001_001_09);
 		expect(selectPain001Format([])).toBe(PAIN_001_001_09);

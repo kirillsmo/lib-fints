@@ -23,7 +23,7 @@
 		"build": "rm -rf ./dist && tsc && biome check",
 		"lint": "biome check --fix",
 		"test": "vitest",
-		"preprepare": "pnpm run build"
+		"prepare": "tsc"
 	},
 	"keywords": [
 		"FinTS",

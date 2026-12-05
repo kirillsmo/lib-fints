@@ -1,3 +1,4 @@
+import { BankCommunicationError } from './bankCommunicationError.js';
 import { TanMediaRequirement, TanProcess } from './codes.js';
 import type { FinTSConfig } from './config.js';
 import { HttpClient } from './httpClient.js';
@@ -10,6 +11,7 @@ import { EndDialogInteraction } from './interactions/endDialogInteraction.js';
 import { InitDialogInteraction } from './interactions/initDialogInteraction.js';
 import { CustomerMessage, CustomerOrderMessage, type Message } from './message.js';
 import { PARTED, type PartedSegment } from './partedSegment.js';
+import { errorMessage } from './responseError.js';
 import type { Segment, SegmentWithContinuationMark } from './segment.js';
 import { decode } from './segment.js';
 import { HKEND } from './segments/HKEND.js';
@@ -239,10 +241,44 @@ export class Dialog {
 	}
 
 	/**
-	 * Sends a message, collects a response the bank spreads over several messages and
-	 * lets the interaction turn the result into a client response.
+	 * Sends a message and returns the client response. A failure of the exchange with the bank
+	 * (BankCommunicationError) does not throw: it ends the dialog and returns a failed response.
 	 */
 	private async sendAndHandle(
+		message: CustomerMessage,
+		interaction: CustomerInteraction,
+	): Promise<ClientResponse> {
+		try {
+			return await this.sendAndProcess(message, interaction);
+		} catch (error) {
+			if (!(error instanceof BankCommunicationError)) {
+				throw error;
+			}
+
+			// The state of the dialog at the bank is unknown, so it is not used any more and no
+			// HKEND is attempted over a connection that just failed. What was collected so far
+			// belongs to a result that will not be complete.
+			this.hasEnded = true;
+			this.pendingPortions = [];
+			const failedResponse: ClientResponse = {
+				dialogId: this.dialogId,
+				success: false,
+				bankingInformationUpdated: false,
+				bankAnswers: [],
+				requiresTan: false,
+				// the original error (e.g. the TimeoutError) is the cause, if there is one
+				error: { message: error.message, cause: error.cause ?? error },
+			};
+			interaction.prepareFailedResponse(failedResponse);
+			return failedResponse;
+		}
+	}
+
+	/**
+	 * Sends a message, collects a response the bank spreads over several messages and lets the
+	 * interaction turn the result into a client response.
+	 */
+	private async sendAndProcess(
 		message: CustomerMessage,
 		interaction: CustomerInteraction,
 	): Promise<ClientResponse> {
@@ -250,15 +286,22 @@ export class Dialog {
 		const decidingMessage = await this.handlePartedMessages(message, responseMessage, interaction);
 		const result = decidingMessage ?? responseMessage;
 		this.restorePendingPortions(result);
+		let clientResponse: ClientResponse;
 
 		try {
-			return interaction.handleClientResponse(result);
+			clientResponse = interaction.handleClientResponse(result);
 		} catch (error) {
-			// The bank answered, but the answer could not be processed (e.g. a statement that
-			// does not parse). The dialog is open at the bank and nobody else will end it.
 			await this.endAfterFailure(result);
 			throw error;
 		}
+
+		if (clientResponse.error) {
+			// The bank answered, but the answer could not be processed (e.g. a statement that
+			// does not parse). The dialog is healthy and open at the bank, and nobody else
+			// will end it.
+			await this.endAfterFailure(result);
+		}
+		return clientResponse;
 	}
 
 	/**
@@ -276,7 +319,7 @@ export class Dialog {
 		return this.httpClient.sendMessage(message);
 	}
 
-	/** Best effort: tries to end the dialog at the bank and never hides the original error. */
+	/** Best effort: tries to end the dialog at the bank; a failure to do so is ignored, the dialog times out there. */
 	private async endAfterFailure(lastResponse: Message): Promise<void> {
 		if (this.hasEnded) {
 			return;
@@ -284,17 +327,20 @@ export class Dialog {
 
 		this.hasEnded = true;
 
+		const failedInteractionIndex = this.currentInteractionIndex;
 		try {
 			this.dialogId = lastResponse.findSegment<HNHBKSegment>(HNHBK.Id)?.dialogId ?? this.dialogId;
-			this.currentInteractionIndex = this.interactions.findIndex(
-				(interaction) => interaction.segId === HKEND.Id,
-			);
-			if (this.currentInteractionIndex < 0) {
+			const endIndex = this.interactions.findIndex((interaction) => interaction.segId === HKEND.Id);
+			if (endIndex < 0) {
 				return;
 			}
+			this.currentInteractionIndex = endIndex;
 			await this.httpClient.sendMessage(this.createCurrentCustomerMessage());
 		} catch {
 			// the dialog will time out at the bank
+		} finally {
+			// the failed interaction stays the current one, its response is stored under it
+			this.currentInteractionIndex = failedInteractionIndex;
 		}
 	}
 
@@ -498,7 +544,7 @@ export class Dialog {
 
 		while (responseMessage.hasReturnCode(3040)) {
 			if (++continuations > MAX_CONTINUATIONS) {
-				throw new Error(
+				throw new BankCommunicationError(
 					`Bank still announces more data (code 3040) after ${MAX_CONTINUATIONS} continuation messages`,
 				);
 			}
@@ -508,7 +554,7 @@ export class Dialog {
 				(s) => s.header.segId === interaction.segId,
 			) as SegmentWithContinuationMark;
 			if (!segmentWithContinuation) {
-				throw new Error(
+				throw new BankCommunicationError(
 					`Response contains segment with further information, but corresponding segment could not be found or is not specified`,
 				);
 			}
@@ -516,7 +562,9 @@ export class Dialog {
 			const answer = answers.find((a) => a.code === 3040);
 
 			if (!answer || !answer.params || answer.params.length === 0) {
-				throw new Error('Expected bank answer to contain continuation mark parameters (code 3040)');
+				throw new BankCommunicationError(
+					'Expected bank answer to contain continuation mark parameters (code 3040)',
+				);
 			}
 
 			segmentWithContinuation.continuationMark = answer.params[0];
@@ -559,11 +607,22 @@ export class Dialog {
 		const withoutPlaceholders = callersMessage.segments.filter(
 			(segment) => segment.header.segId !== PARTED.Id,
 		);
-		withoutPlaceholders.splice(index, 0, ...rawPortions.map((raw) => decode(raw)));
+		withoutPlaceholders.splice(index, 0, ...rawPortions.map((raw) => this.decodePortion(raw)));
 		callersMessage.segments = withoutPlaceholders;
 		return undefined;
 	}
 
+	private decodePortion(raw: string): Segment {
+		try {
+			return decode(raw);
+		} catch (error) {
+			throw new BankCommunicationError(`The bank's answer cannot be read: ${errorMessage(error)}`, {
+				cause: error,
+			});
+		}
+	}
+
+	/** A missing HNHBK/HNHBS means a message we built ourselves is broken; that is a bug, not a communication failure. */
 	private renumber(message: CustomerMessage): void {
 		const hnhbkSegment = message.findSegment<HNHBKSegment>(HNHBK.Id);
 		if (!hnhbkSegment) {

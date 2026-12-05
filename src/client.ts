@@ -1100,11 +1100,21 @@ export class FinTSClient {
 				? response
 				: { ...response, bankingInformationUpdated: true };
 
+		// A failed exchange with the bank comes back as a response with an error; for a transfer
+		// it leaves the outcome as unknown as an error thrown, and is handled as one
+		const run = async (send: () => Promise<Map<string, ClientResponse>>) => {
+			for (const { error } of (await send()).values()) {
+				if (error) {
+					throw error.cause instanceof Error ? error.cause : new Error(error.message);
+				}
+			}
+		};
+
 		transfer.tanReference = undefined;
 
 		try {
 			order.lastResponse = undefined;
-			await step();
+			await run(step);
 			response = this.toTransferResponse(order, dialog);
 			let waitedSeconds = 0;
 
@@ -1128,7 +1138,7 @@ export class FinTSClient {
 				waitedSeconds += waitSeconds;
 				await this.sleep(waitSeconds * 1000);
 				order.lastResponse = undefined;
-				await dialog.continueWith(new VopPollInteraction(order));
+				await run(() => dialog.continueWith(new VopPollInteraction(order)));
 				// The caller sees what the bank said on every poll of this call
 				const earlierAnswers: TransferResponse['bankAnswers'] = response.bankAnswers;
 				response = this.toTransferResponse(order, dialog);

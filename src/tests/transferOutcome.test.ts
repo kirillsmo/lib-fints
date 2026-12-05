@@ -31,4 +31,27 @@ describe('classifyTransferOutcome', () => {
 		expect(classifyTransferOutcome([about(20, 3), about(9000, 4)])).toBe('unclear');
 		expect(classifyTransferOutcome([other(3091, 'HKVPP'), other(3076, 'HKTAN')])).toBe('unclear');
 	});
+
+	describe('instant payments', () => {
+		const status = (paymentStatus: number): TransferAnswer => ({
+			code: 0,
+			segId: 'HKIPS',
+			aboutOrder: true,
+			messageNumber: 4,
+			paymentStatus,
+		});
+
+		it('takes 3270 for an error and 3045 for a receipt', () => {
+			expect(classifyTransferOutcome([about(3270)])).toBe('refused');
+			expect(classifyTransferOutcome([about(3045), about(9800, 4)])).toBe('unclear');
+		});
+
+		it('after 3045 counts only the status: 7 sent, a rejection refused, anything else unclear', () => {
+			expect(classifyTransferOutcome([about(20), about(3045)])).toBe('unclear');
+			expect(classifyTransferOutcome([about(3045), status(3), status(7)])).toBe('sent');
+			expect(classifyTransferOutcome([about(3045), status(8)])).toBe('refused');
+			expect(classifyTransferOutcome([about(3045), status(5)])).toBe('unclear');
+			expect(classifyTransferOutcome([about(3045), status(4)])).toBe('unclear');
+		});
+	});
 });

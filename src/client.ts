@@ -12,7 +12,10 @@ import { CreditCardStatementInteractionHKKKU } from './interactions/creditcardSt
 import {
 	CreditTransferInteraction,
 	CreditTransferOrder,
+	InstantStatusInteraction,
+	type InstantStatusQuery,
 	isCollective,
+	isInstant,
 	type PreparedTransfer,
 	type TransferKind,
 	type TransferResponse,
@@ -49,11 +52,15 @@ import {
 import { readPain001 } from './pain001Reader.js';
 import { DKKKU } from './segments/DKKKU.js';
 import type { HICCMSParameter } from './segments/HICCMS.js';
+import type { HIIPSSParameter } from './segments/HIIPSS.js';
+import type { HIIPZSParameter } from './segments/HIIPZS.js';
 import type { HISPASParameter } from './segments/HISPAS.js';
 import type { HIVPPSParameter } from './segments/HIVPPS.js';
 import { HKCAZ } from './segments/HKCAZ.js';
 import { HKEKA } from './segments/HKEKA.js';
 import { HKIDN } from './segments/HKIDN.js';
+import { HKIPS } from './segments/HKIPS.js';
+import { HKIPZ } from './segments/HKIPZ.js';
 import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
 import { HKSAL } from './segments/HKSAL.js';
@@ -67,9 +74,11 @@ export interface SynchronizeResponse extends InitResponse {}
 
 /**
  * A transfer order whose pain.001 the caller built. The document goes to the bank as it is.
- * @property kind the order: HKCCS, or HKCCM for several transfers approved once
+ * @property kind the order: HKCCS, or HKCCM for several transfers approved once; HKIPZ and
+ * HKIPM for the same as instant payments
  * @property painMessage the pain.001 as text: one payment information block, its debtor the
- * account, executed as soon as possible (ReqdExctnDt 1999-01-01)
+ * account, executed as soon as possible (ReqdExctnDt 1999-01-01), marked as instant
+ * (LclInstrm INST) exactly for HKIPZ and HKIPM
  * @property singleBookings HKCCM: ask the bank to book each transfer on its own
  */
 export type TransferOrderRequest = {
@@ -98,6 +107,11 @@ export type BatchTransferOptions = {
  * @property singleBookingAllowed HKCCM: whether single bookings may be asked for
  * @property maxCheckedTransfers the most transfers of a collective order the payee check
  * covers (HIVPPS); larger orders are refused
+ * @property formats HKIPZ: the pain.001 formats the bank lists for it (HIIPZS)
+ * @property conversionAllowed HKIPZ: whether the bank lets the customer allow a conversion
+ * into a standard transfer; this library never allows it
+ * @property statusQuery HKIPZ: whether the bank answers status requests (HKIPS)
+ * @property rawParameters HKIPM: the bank's parameters (HIIPMS) as it sends them, unread
  */
 export type TransferParameters = {
 	kind: TransferKind;
@@ -108,6 +122,10 @@ export type TransferParameters = {
 	sumRequired?: boolean;
 	singleBookingAllowed?: boolean;
 	maxCheckedTransfers?: number;
+	formats?: string[];
+	conversionAllowed?: boolean;
+	statusQuery?: boolean;
+	rawParameters?: string[];
 };
 
 /** How long the bank may take for a Verification of Payee result, counting the waits between polls */
@@ -116,6 +134,11 @@ const VOP_TIMEOUT_SECONDS = 60;
 const VOP_DEFAULT_WAIT_SECONDS = 2;
 /** The format the DK VoP specification names, for a bank whose HIVPPS lists none */
 const VOP_DEFAULT_REPORT_FORMAT = 'urn:iso:std:iso:20022:tech:xsd:pain.002.001.10';
+/** Status requests for an instant payment before its outcome counts as unclear */
+const INSTANT_MAX_STATUS_QUERIES = 10;
+/** The wait before a status request when HIIPSS names none, and the most this library waits */
+const INSTANT_DEFAULT_WAIT_SECONDS = 2;
+const INSTANT_MAX_WAIT_SECONDS = 30;
 
 type PendingTransfer = {
 	order: CreditTransferOrder;
@@ -132,7 +155,7 @@ type PendingTransfer = {
 };
 
 /** The orders sendTransferOrder() takes */
-const TRANSFER_KINDS: readonly TransferKind[] = ['HKCCS', 'HKCCM'];
+const TRANSFER_KINDS: readonly TransferKind[] = ['HKCCS', 'HKCCM', 'HKIPZ', 'HKIPM'];
 
 const STEP_IN_FLIGHT =
 	'the transfer is still waiting for the answer to its previous step; wait for that response';
@@ -512,6 +535,43 @@ export class FinTSClient {
 	 * check the account before trying again
 	 */
 	async transfer(account: AccountRef, transfer: CreditTransfer): Promise<TransferResponse> {
+		return this.startSingle('HKCCS', account, transfer);
+	}
+
+	/**
+	 * Checks if the bank supports SEPA Instant Payments (HKIPZ) in general or from the given
+	 * account: what canTransfer() checks, for HKIPZ
+	 * @param account when provided, checks if the account allows instant payments and has an IBAN
+	 * @returns true if the bank (and account) supports instant payments
+	 */
+	canInstantTransfer(account?: AccountRef): boolean {
+		return this.canTransferAs('HKIPZ', account);
+	}
+
+	/**
+	 * Starts a SEPA Instant Payment (HKIPZ). It runs as `transfer()` does, with the same
+	 * responses and steps after them, the payee check included. The bank is never allowed to
+	 * turn it into a standard transfer.
+	 *
+	 * Where the bank accepts it without a final status (3045), the call asks for the status
+	 * (HKIPS) until the bank reports one, at most 10 times: status 7 is `success`; a rejection
+	 * is `success: false`; no final status is `success: false` with `outcomeUncertain`. Where the
+	 * bank cannot execute it instantly (3270), it ends with `success: false`, nothing executed and
+	 * no standard transfer sent: `bankAnswers` and `answers` carry the 3270.
+	 * @param account the account to transfer from
+	 * @param transfer the payee, amount and purpose
+	 * @throws SepaValidationError when the transfer data is invalid
+	 * @throws Error when a transfer is already in progress or the account cannot send instant payments
+	 */
+	async instantTransfer(account: AccountRef, transfer: CreditTransfer): Promise<TransferResponse> {
+		return this.startSingle('HKIPZ', account, transfer);
+	}
+
+	private startSingle(
+		kind: 'HKCCS' | 'HKIPZ',
+		account: AccountRef,
+		transfer: CreditTransfer,
+	): Promise<TransferResponse> {
 		this.checkNoTransferInProgress();
 
 		// The payment as it is now: the caller's objects may change during the login
@@ -529,7 +589,7 @@ export class FinTSClient {
 						debtorName: transfer.debtorName,
 					}
 				: transfer;
-		return this.startTransfer(() => this.prepareTransfer(accountRef, payment));
+		return this.startTransfer(() => this.prepareTransfer(accountRef, payment, kind));
 	}
 
 	/**
@@ -592,6 +652,38 @@ export class FinTSClient {
 		transfers: CreditTransfer[],
 		options: BatchTransferOptions = {},
 	): Promise<TransferResponse> {
+		return this.startBatch('HKCCM', account, transfers, options);
+	}
+
+	/**
+	 * Checks if the bank lists collective SEPA Instant Payments (HKIPM) and supports them in
+	 * general or from the given account: what canBatchTransfer() checks, for HKIPM
+	 * @param account when provided, checks if the account allows them and has an IBAN
+	 */
+	canInstantBatchTransfer(account?: AccountRef): boolean {
+		return this.canTransferAs('HKIPM', account);
+	}
+
+	/**
+	 * Starts a collective SEPA Instant Payment (HKIPM), as `batchTransfer()` does. The bank's
+	 * limits for it (HIIPMS) are not read, and single bookings are not offered. An order the bank
+	 * accepts without a final status (3045) ends with `outcomeUncertain`: this library asks for
+	 * the status of single instant payments only. 3270 ends it as `instantTransfer()` describes.
+	 */
+	async instantBatchTransfer(
+		account: AccountRef,
+		transfers: CreditTransfer[],
+		options: BatchTransferOptions = {},
+	): Promise<TransferResponse> {
+		return this.startBatch('HKIPM', account, transfers, options);
+	}
+
+	private startBatch(
+		kind: 'HKCCM' | 'HKIPM',
+		account: AccountRef,
+		transfers: CreditTransfer[],
+		options: BatchTransferOptions,
+	): Promise<TransferResponse> {
 		this.checkNoTransferInProgress();
 		const accountRef = typeof account === 'string' ? account : { ...account };
 		// The payments as they are now: the caller's objects may change during the login
@@ -611,7 +703,7 @@ export class FinTSClient {
 			: transfers;
 		const { singleBookings, debtorName } = options ?? {};
 		return this.startTransfer(() =>
-			this.prepareBatch(accountRef, payments, { singleBookings, debtorName }),
+			this.prepareBatch(kind, accountRef, payments, { singleBookings, debtorName }),
 		);
 	}
 
@@ -638,6 +730,25 @@ export class FinTSClient {
 			tanRequired: !!transaction.tanRequired,
 			vopRequired,
 		};
+
+		if (kind === 'HKIPZ') {
+			const params = transaction.params as HIIPZSParameter | undefined;
+			return {
+				...base,
+				formats: this.listedFormats(kind),
+				conversionAllowed: params?.conversionAllowed,
+				statusQuery: !!this.getInstantStatusQuery(),
+			};
+		}
+
+		if (kind === 'HKIPM') {
+			const params = transaction.params as unknown;
+			return {
+				...base,
+				rawParameters: Array.isArray(params) ? params.map(String) : undefined,
+				maxCheckedTransfers: vopRequired ? vop?.maxOptInTransactions || undefined : undefined,
+			};
+		}
 
 		if (!isCollective(kind)) {
 			return base;
@@ -879,7 +990,7 @@ export class FinTSClient {
 			throw new Error(`account ${describeAccount(account)} has no IBAN to transfer from`);
 		}
 
-		const descriptor = this.selectTransferFormat();
+		const descriptor = selectPain001Format(this.listedFormats(kind));
 
 		if (!descriptor) {
 			throw new Error(
@@ -907,8 +1018,12 @@ export class FinTSClient {
 	 * when the transfer is created, and again right before it is first sent, after the dialog
 	 * initialisation may have brought new parameters
 	 */
-	private prepareTransfer(account: AccountRef, transfer: CreditTransfer): PreparedTransfer {
-		const { orderVersion, descriptor, vopParameters } = this.checkTransferSupport(account);
+	private prepareTransfer(
+		account: AccountRef,
+		transfer: CreditTransfer,
+		kind: 'HKCCS' | 'HKIPZ' = 'HKCCS',
+	): PreparedTransfer {
+		const { orderVersion, descriptor, vopParameters } = this.checkTransferSupport(account, kind);
 		const bankAccount = this.config.getBankAccount(account);
 		const pain = buildPain001(
 			{
@@ -918,14 +1033,17 @@ export class FinTSClient {
 			},
 			transfer,
 			descriptor,
+			undefined,
+			{ instant: isInstant(kind) },
 		);
 
 		return {
-			kind: 'HKCCS',
+			kind,
 			account: internationalAccount(this.config, bankAccount),
 			pain,
 			orderVersion,
 			vopParameters,
+			statusQuery: kind === 'HKIPZ' ? this.getInstantStatusQuery() : undefined,
 		};
 	}
 
@@ -954,8 +1072,16 @@ export class FinTSClient {
 			throw new Error(`the bank does not list the pain.001 format of the document for ${kind}`);
 		}
 
-		if (pain.instant) {
+		// No order of one kind goes as the other: no silent fallback either way
+		if (pain.instant && !isInstant(kind)) {
 			throw new SepaValidationError('LclInstrm', `an instant payment cannot go as ${kind}`);
+		}
+
+		if (!pain.instant && isInstant(kind)) {
+			throw new SepaValidationError(
+				'LclInstrm',
+				`${kind} needs a document marked as instant (INST)`,
+			);
 		}
 
 		if (!isCollective(kind)) {
@@ -969,6 +1095,7 @@ export class FinTSClient {
 				pain,
 				orderVersion,
 				vopParameters,
+				statusQuery: kind === 'HKIPZ' ? this.getInstantStatusQuery() : undefined,
 			};
 		}
 
@@ -989,11 +1116,11 @@ export class FinTSClient {
 
 	/** Prepares a collective transfer the library builds, as prepareTransfer() does */
 	private prepareBatch(
+		kind: 'HKCCM' | 'HKIPM',
 		account: AccountRef,
 		transfers: CreditTransfer[],
 		options: BatchTransferOptions,
 	): PreparedTransfer {
-		const kind = 'HKCCM';
 		const { orderVersion, descriptor, vopParameters } = this.checkTransferSupport(account, kind);
 		const bankAccount = this.config.getBankAccount(account);
 		const pain = buildCollectivePain001(
@@ -1004,7 +1131,10 @@ export class FinTSClient {
 			},
 			transfers,
 			descriptor,
-			options.singleBookings ? { batchBooking: false } : {},
+			{
+				...(options.singleBookings ? { batchBooking: false } : {}),
+				instant: isInstant(kind),
+			},
 		);
 
 		return this.collectiveOrder(
@@ -1066,17 +1196,40 @@ export class FinTSClient {
 		};
 	}
 
-	/** The pain.001 formats the bank lists for the order: HISPAS's */
-	private listedFormats(_kind: TransferKind): string[] {
-		return (
-			this.config.getTransactionParameters<HISPASParameter>(HKSPA.Id)?.supportedSepaFormats ?? []
-		);
+	/** The pain.001 formats the bank lists for the order: HIIPZS's for HKIPZ, else HISPAS's */
+	private listedFormats(kind: TransferKind): string[] {
+		const instant =
+			kind === 'HKIPZ'
+				? this.config.getTransactionParameters<HIIPZSParameter>(HKIPZ.Id)?.supportedSepaFormats
+				: undefined;
+		return instant?.some((format) => !!format)
+			? instant
+			: (this.config.getTransactionParameters<HISPASParameter>(HKSPA.Id)?.supportedSepaFormats ??
+					[]);
 	}
 
-	private selectTransferFormat(): string | undefined {
-		return selectPain001Format(
-			this.config.getTransactionParameters<HISPASParameter>(HKSPA.Id)?.supportedSepaFormats,
-		);
+	/**
+	 * How to ask for the status of an instant payment (HKIPS)
+	 * @returns undefined when the bank does not offer the request in a version this library speaks
+	 */
+	private getInstantStatusQuery(): InstantStatusQuery | undefined {
+		const hkipsVersion = this.config.getMaxSupportedTransactionVersion(HKIPS.Id);
+
+		if (!hkipsVersion) {
+			return undefined;
+		}
+
+		const params = this.config.getTransactionParameters<HIIPSSParameter>(HKIPS.Id);
+		const formats = (params?.supportedSepaFormats ?? []).filter((format) => !!format);
+		const wait = Number(params?.minWaitSeconds);
+		return {
+			hkipsVersion,
+			reportFormats: formats.length ? formats : [VOP_DEFAULT_REPORT_FORMAT],
+			waitSeconds: Math.min(
+				INSTANT_MAX_WAIT_SECONDS,
+				Number.isFinite(wait) && wait > 0 ? wait : INSTANT_DEFAULT_WAIT_SECONDS,
+			),
+		};
 	}
 
 	/**
@@ -1191,6 +1344,25 @@ export class FinTSClient {
 				order.lastResponse = undefined;
 				await dialog.continueWith(new VopPollInteraction(order));
 				// The caller sees what the bank said on every poll of this call
+				const earlierAnswers: TransferResponse['bankAnswers'] = response.bankAnswers;
+				response = this.toTransferResponse(order, dialog);
+				response = { ...response, bankAnswers: [...earlierAnswers, ...response.bankAnswers] };
+			}
+
+			while (order.status === 'awaitingStatus' && response.success) {
+				if (order.statusQueries >= INSTANT_MAX_STATUS_QUERIES) {
+					order.status = 'failed';
+					const { reason } = order.evidence.giveUp(
+						`The bank reported no final status of the instant payment after ${INSTANT_MAX_STATUS_QUERIES} requests.`,
+						true,
+					);
+					response = { ...response, success: false, outcomeUncertain: true, failureReason: reason };
+					break;
+				}
+
+				await this.sleep((order.statusQuery?.waitSeconds ?? INSTANT_DEFAULT_WAIT_SECONDS) * 1000);
+				order.lastResponse = undefined;
+				await dialog.continueWith(new InstantStatusInteraction(order));
 				const earlierAnswers: TransferResponse['bankAnswers'] = response.bankAnswers;
 				response = this.toTransferResponse(order, dialog);
 				response = { ...response, bankAnswers: [...earlierAnswers, ...response.bankAnswers] };

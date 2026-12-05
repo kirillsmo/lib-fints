@@ -17,6 +17,7 @@ export type { AccountBalanceResponse } from './interactions/balanceInteraction.j
 export type { CreditCardStatementResponse } from './interactions/creditcardStatementInteraction.js';
 export {
 	isCollective,
+	isInstant,
 	type TransferKind,
 	type TransferResponse,
 	type VopResult,

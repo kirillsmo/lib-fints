@@ -1,10 +1,14 @@
 import { TanProcess } from '../codes.js';
 import type { CustomerMessage, Message } from '../message.js';
 import type { Segment } from '../segment.js';
+import { HIIPS, type HIIPSSegment } from '../segments/HIIPS.js';
 import { type Answer, HIRMG, type HIRMGSegment } from '../segments/HIRMG.js';
 import { HIRMS, type HIRMSSegment } from '../segments/HIRMS.js';
 import { HKCCM } from '../segments/HKCCM.js';
 import { HKCCS } from '../segments/HKCCS.js';
+import { HKIPM } from '../segments/HKIPM.js';
+import { HKIPS } from '../segments/HKIPS.js';
+import { HKIPZ } from '../segments/HKIPZ.js';
 import { HKTAN, type HKTANSegment } from '../segments/HKTAN.js';
 import { HKVPA } from '../segments/HKVPA.js';
 import { HKVPP } from '../segments/HKVPP.js';
@@ -16,7 +20,7 @@ import { HNHBK, type HNHBKSegment } from '../segments/HNHBK.js';
  * for the payment (HKTAN), or the message as a whole (HIRMG, and HIRMS to any other
  * segment)
  */
-type AnswerRole = 'payment' | 'check' | 'authorization' | 'tan' | 'message';
+type AnswerRole = 'payment' | 'check' | 'authorization' | 'tan' | 'status' | 'message';
 
 /** What a message of a transfer does, by the segments it carries */
 type MessageKind =
@@ -32,6 +36,8 @@ type MessageKind =
 	| 'poll'
 	/** HKVPA alone, for an order the bank holds after a match */
 	| 'authorization'
+	/** HKIPS: the status of an instant payment the bank accepted (3045); read-only */
+	| 'instantStatus'
 	| 'other';
 
 type SentMessage = {
@@ -59,6 +65,11 @@ export type TransferAnswer = {
 	aboutOrder: boolean;
 	/** The number of the message it answers */
 	messageNumber: number;
+	/**
+	 * The status the bank reports for an instant payment (HIIPS to HKIPS), with code 0: 7
+	 * executed; 2, 6, 8, 9 rejected; 5 a return; 1, 3, 4 not final
+	 */
+	paymentStatus?: number;
 };
 
 /** sent: executed; refused: nothing of it can execute; unclear: check the account */
@@ -68,25 +79,47 @@ export type TransferOutcome = 'sent' | 'refused' | 'unclear';
  * What became of an order, by the answers about it alone, strictly: sent only with 0020
  * to the order and no error to it after; refused with an error to the order and no 0010 to
  * it before; unclear otherwise, an approval not given in time, a lost answer, 3091 with
- * 3076, and a 0020 to HKVPA alone included.
+ * 3076, and a 0020 to HKVPA alone included. An instant payment the bank accepted without a
+ * final status (3045) is sent only with status 7 and refused with a rejecting status; 3270
+ * (no instant payment possible) counts as an error.
  * @param answers every answer of the transfer, as `TransferResponse.answers` has them
  */
 export function classifyTransferOutcome(answers: readonly TransferAnswer[]): TransferOutcome {
 	const about = answers.filter((answer) => answer.aboutOrder);
+	const isError = (answer: TransferAnswer) =>
+		answer.code >= STATUS_INDIFFERENT || answer.code === INSTANT_IMPOSSIBLE;
+	// 3045: whatever else the answer says, only the status the bank reports later is final
+	const statusPending = about.some((answer) => answer.code === ACCEPTED_STATUS_PENDING);
 	let received = false;
 
 	for (const [index, answer] of about.entries()) {
-		if (answer.code === EXECUTED) {
-			return about.slice(index).some((later) => later.code >= STATUS_INDIFFERENT)
-				? 'unclear'
-				: 'sent';
+		const status = answer.paymentStatus;
+
+		if (status !== undefined) {
+			if (status === STATUS_EXECUTED) {
+				return about.slice(index).some(isError) ? 'unclear' : 'sent';
+			}
+
+			if (STATUS_REJECTED.includes(status)) {
+				return 'refused';
+			}
+
+			if (!STATUS_OPEN.includes(status)) {
+				return 'unclear';
+			}
+
+			continue;
 		}
 
-		if (answer.code >= STATUS_INDIFFERENT) {
+		if (answer.code === EXECUTED && !statusPending) {
+			return about.slice(index).some(isError) ? 'unclear' : 'sent';
+		}
+
+		if (isError(answer)) {
 			return received ? 'unclear' : 'refused';
 		}
 
-		received ||= answer.code === RECEIVED;
+		received ||= answer.code === RECEIVED || answer.code === ACCEPTED_STATUS_PENDING;
 	}
 
 	return 'unclear';
@@ -102,10 +135,14 @@ type CurrentAnswer = {
 	rejected: boolean;
 	/** Whether the answer contradicts an execution of the payment */
 	contradicts: boolean;
+	/** The bank accepted the instant payment and reports its final status later (3045) */
+	statusPending: boolean;
+	/** The status of the instant payment the answer reports (HIIPS), if any */
+	paymentStatus?: number;
 };
 
 /** The next step an interaction offers, as far as the Verification of Payee is concerned */
-export type Continuation = 'confirmation' | 'tan' | 'poll';
+export type Continuation = 'confirmation' | 'tan' | 'poll' | 'status';
 
 /**
  * What an interaction reads from an answer beyond the codes: a continuation; 'none' when
@@ -139,6 +176,16 @@ const APPROVAL_UNSUPPORTED = 3958;
 const APPROVAL_PENDING = [3955, 3956];
 /** The bank is not done with the order: 3040 more to come, 3093 the check is still running */
 const PENDING = [3040, 3093];
+/** 3045: the bank accepted the instant payment, its final status is to be asked for (HKIPS) */
+const ACCEPTED_STATUS_PENDING = 3045;
+/** 3270: the bank cannot execute the payment as an instant payment */
+const INSTANT_IMPOSSIBLE = 3270;
+/** The status of an instant payment (HIIPS, "Status SEPA-Auftrag"): 7 executed */
+const STATUS_EXECUTED = 7;
+/** Rejected: by the first collecting agent (2), failed (6), by the payer's (8) or payee's (9) PSP */
+const STATUS_REJECTED = [2, 6, 8, 9];
+/** Not final: scheduled (1), in process (3), processed on the creditor side (4) */
+const STATUS_OPEN = [1, 3, 4];
 /** 9000: the status of the order is indifferent */
 const STATUS_INDIFFERENT = 9000;
 /** The order was submitted twice (DK return codes B.4) */
@@ -147,12 +194,13 @@ const DUPLICATE = 9390;
 const ORDER_UNKNOWN_OR_EXECUTED = 9210;
 
 /** The transfer orders: a transfer dialog carries one of them */
-export const ORDER_IDS: readonly string[] = [HKCCS.Id, HKCCM.Id];
+export const ORDER_IDS: readonly string[] = [HKCCS.Id, HKCCM.Id, HKIPZ.Id, HKIPM.Id];
 
 const ROLES: Record<string, AnswerRole> = {
 	...Object.fromEntries(ORDER_IDS.map((segId) => [segId, 'payment' as const])),
 	[HKVPP.Id]: 'check',
 	[HKVPA.Id]: 'authorization',
+	[HKIPS.Id]: 'status',
 };
 
 /**
@@ -208,6 +256,8 @@ export class TransferEvidence {
 	private duplicate = false;
 	/** The bank rejected HKVPA in a way that admits the order may have executed */
 	private maybeExecutedBefore = false;
+	/** Why the bank cannot execute the instant payment: 3270, or a rejecting status */
+	private instantRefusal?: string;
 
 	/**
 	 * Takes in a message right before it goes out. A payment the guard does not allow is
@@ -220,19 +270,21 @@ export class TransferEvidence {
 		const hktan = segments.find((segment) => segment.header.segId === HKTAN.Id) as
 			| HKTANSegment
 			| undefined;
-		const kind: MessageKind = ORDER_IDS.some(has)
-			? has(HKVPA.Id)
-				? 'continuation'
-				: 'submission'
-			: hktan?.tanProcess === TanProcess.Process2
-				? 'approval'
-				: hktan?.tanProcess === TanProcess.Status
-					? 'statusQuery'
-					: has(HKVPP.Id)
-						? 'poll'
-						: has(HKVPA.Id)
-							? 'authorization'
-							: 'other';
+		const kind: MessageKind = has(HKIPS.Id)
+			? 'instantStatus'
+			: ORDER_IDS.some(has)
+				? has(HKVPA.Id)
+					? 'continuation'
+					: 'submission'
+				: hktan?.tanProcess === TanProcess.Process2
+					? 'approval'
+					: hktan?.tanProcess === TanProcess.Status
+						? 'statusQuery'
+						: has(HKVPP.Id)
+							? 'poll'
+							: has(HKVPA.Id)
+								? 'authorization'
+								: 'other';
 
 		if (kind === 'submission' || kind === 'continuation') {
 			this.admit(kind);
@@ -314,6 +366,13 @@ export class TransferEvidence {
 		];
 		const codes = answers.map((answer) => answer.code);
 		const carriesPayment = kind === 'submission' || kind === 'continuation';
+		// Only an answer to HKIPS reports the status; HIIPZ's status field is not read
+		const paymentStatus =
+			kind === 'instantStatus'
+				? message
+						.findAllSegments<HIIPSSegment>(HIIPS.Id)
+						.find((hiips) => hiips.status !== undefined)?.status
+				: undefined;
 		this.answers.push(
 			...message.findAllSegments<HIRMGSegment>(HIRMG.Id).flatMap((hirmg) =>
 				hirmg.answers.map((answer) => ({
@@ -337,6 +396,17 @@ export class TransferEvidence {
 					messageNumber: sent?.msgNr ?? 0,
 				}));
 			}),
+			...(paymentStatus === undefined
+				? []
+				: [
+						{
+							code: 0,
+							segId: HKIPS.Id,
+							aboutOrder: true,
+							messageNumber: sent?.msgNr ?? 0,
+							paymentStatus,
+						},
+					]),
 		);
 		const payment = answers.filter((answer) =>
 			carriesPayment
@@ -347,11 +417,25 @@ export class TransferEvidence {
 		const errorTo = (role: AnswerRole) =>
 			answers.filter((answer) => answer.role === role && answer.code >= STATUS_INDIFFERENT);
 
+		// 3045 to the order: accepted, not executed, whatever else the answer says
+		const statusPending = paymentHas(ACCEPTED_STATUS_PENDING);
+
 		if (
-			paymentHas(EXECUTED) ||
-			(carriesPayment && codes.includes(VOP_WAIVED) && codes.includes(SCA_WAIVED))
+			!statusPending &&
+			(paymentHas(EXECUTED) ||
+				paymentStatus === STATUS_EXECUTED ||
+				(carriesPayment && codes.includes(VOP_WAIVED) && codes.includes(SCA_WAIVED)))
 		) {
 			this.executed = true;
+		}
+
+		if (paymentHas(INSTANT_IMPOSSIBLE)) {
+			this.instantRefusal =
+				'The bank cannot execute the transfer as an instant payment (3270); it was not sent as a standard transfer.';
+		}
+
+		if (paymentStatus !== undefined && STATUS_REJECTED.includes(paymentStatus)) {
+			this.instantRefusal = `The bank reports the instant payment as rejected (status ${paymentStatus}).`;
 		}
 
 		if (carriesPayment || kind === 'poll') {
@@ -368,12 +452,19 @@ export class TransferEvidence {
 		const receipt = payment.find(
 			(answer) =>
 				answer.code === RECEIVED ||
+				answer.code === ACCEPTED_STATUS_PENDING ||
 				(answer.code === AWAITING_APPROVAL && answer.role === 'payment'),
 		);
 		const processing = payment.find((answer) => answer.code === PROCESSING);
-		const rejected = carriesPayment && payment.some((answer) => answer.code >= STATUS_INDIFFERENT);
+		const rejected =
+			carriesPayment &&
+			payment.some(
+				(answer) => answer.code >= STATUS_INDIFFERENT || answer.code === INSTANT_IMPOSSIBLE,
+			);
+		// A rejecting status is the bank's final word on the payment it accepted with 3045
+		const finallyRejected = paymentStatus !== undefined && STATUS_REJECTED.includes(paymentStatus);
 
-		if (rejected && !receipt && !processing && !paymentHas(DUPLICATE)) {
+		if (finallyRejected || (rejected && !receipt && !processing && !paymentHas(DUPLICATE))) {
 			// The bank refused the order it was sent: nothing of it can execute
 			this.received = undefined;
 			this.processing = undefined;
@@ -420,12 +511,15 @@ export class TransferEvidence {
 					?.params?.[0] || undefined,
 			unreadable,
 			rejected,
+			statusPending: statusPending && !this.executed,
+			paymentStatus,
 			contradicts:
 				!!unreadable ||
 				tanRequested ||
 				codes.some(
 					(code) =>
 						code >= STATUS_INDIFFERENT ||
+						code === INSTANT_IMPOSSIBLE ||
 						code === APPROVAL_VOIDED ||
 						code === APPROVAL_UNSUPPORTED ||
 						APPROVAL_PENDING.includes(code) ||
@@ -440,6 +534,16 @@ export class TransferEvidence {
 	 */
 	get touchdownPoint(): string | undefined {
 		return this.current?.touchdownPoint;
+	}
+
+	/** Whether the latest answer accepted the instant payment without its final status (3045) */
+	get statusPending(): boolean {
+		return !!this.current?.statusPending;
+	}
+
+	/** The status of the instant payment the latest answer reports, if any */
+	get paymentStatus(): number | undefined {
+		return this.current?.paymentStatus;
 	}
 
 	/** The bank holds the order for an authorisation by HKVPA alone (3076 after a match) */
@@ -483,6 +587,7 @@ export class TransferEvidence {
 
 		const reason =
 			current?.unreadable ??
+			this.instantRefusal ??
 			(current?.rejected
 				? 'The bank rejected the order, see bankAnswers.'
 				: codes.some((code) => code >= STATUS_INDIFFERENT)

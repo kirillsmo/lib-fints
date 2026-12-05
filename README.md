@@ -265,12 +265,22 @@ if (client.canBatchTransfer(account)) {
 
 Collective orders have not been sent to a bank with this library yet.
 
+#### Instant payments
+
+`instantTransfer(account, transfer)` sends a SEPA Instant Payment (`HKIPZ`) behind `canInstantTransfer(account)`; `instantBatchTransfer(account, transfers, options?)` sends a collective one (`HKIPM`) behind `canInstantBatchTransfer(account)`, only where the bank lists `HKIPM`. They take the same steps and give the same responses as `transfer()` and `batchTransfer()`, the payee check included. The document is marked `LclInstrm` `INST`; `sendTransferOrder()` takes such a document only as `HKIPZ` or `HKIPM`, and those only with it.
+
+- **No silent fallback.** `HKIPZ` always says that the bank may not turn it into a standard transfer. Where the bank cannot execute it instantly (3270), the transfer ends with `success: false`; the 3270 is in `bankAnswers` and `answers`, and nothing else is sent.
+- **Final status.** Where the bank accepts the payment without a final status (3045), the call asks for it (`HKIPS`, under the reference of `HIIPZ`), waiting what `HIIPSS` asks before each request, at most 10 times. Status 7 is `success`. A rejecting status (2, 6, 8, 9) is `success: false`. No final status by then is `success: false` with `outcomeUncertain`. An `HKIPM` accepted with 3045 ends with `outcomeUncertain`; its status is not asked for.
+- `getTransferParameters('HKIPZ')` returns the formats the bank lists (`HIIPZS`, else `HISPAS`) and whether it answers status requests; `getTransferParameters('HKIPM')` returns `HIIPMS` as the bank sends it, unread.
+
+The layouts of `HKIPZ` v2, `HIIPZ`, `HKIPS`, `HIIPS`, `HIIPSS` follow phpFinTS; `HKIPM` is assumed to be laid out as `HKCCM`. None of them has been sent to a bank with this library yet.
+
 #### What became of a transfer
 
 `response.answers` holds every code of the transfer's answers so far with the segment it is about (`segId`, and `tanFor` for an `HKTAN`), never the bank's text. `classifyTransferOutcome(response.answers)` reads them strictly:
 
-- `sent`: 0020 to the order itself. Next to the order, `HKVPA` gets a 0020 of its own, which is not the order's (an Atruvia bank refused the order beside it).
-- `refused`: an error to the order before any receipt of it.
+- `sent`: 0020 to the order itself; for an instant payment accepted with 3045, status 7 alone (each status is an entry with code 0 and `paymentStatus`). Next to the order, `HKVPA` gets a 0020 of its own, which is not the order's (an Atruvia bank refused the order beside it).
+- `refused`: an error to the order before any receipt of it, 3270 included; for an instant payment accepted with 3045, a rejecting status.
 - `unclear`: anything else; check the account before sending the order again.
 
 #### Orders the application builds
@@ -348,7 +358,8 @@ The following table shows all transactions supported by the FinTSClient interfac
 | **Electronic Statements**  | `getElectronicStatements(account: AccountRef, options?)`              | Fetches the statement document from the electronic mailbox, usually a PDF       | HKEKA                      | ✓           | ✓                |
 | **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer)`             | Sends a SEPA credit transfer, executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKVPP, HKVPA        | ✓           | ✓                |
 | **SEPA Collective Transfer** | `batchTransfer(account: AccountRef, transfers: CreditTransfer[], options?)` | Sends several transfers approved once, with Verification of Payee for every payee (see [Collective transfers](#collective-transfers)) | HKCCM, HKVPP, HKVPA | ✓ | ✓ |
-| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Instant Payment**   | `instantTransfer(account: AccountRef, transfer: CreditTransfer)`, `instantBatchTransfer(account, transfers, options?)` | Sends an instant payment, single or collective, never converted into a standard transfer (see [Instant payments](#instant-payments)) | HKIPZ, HKIPM, HKIPS, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKIPZ, HKIPM, HKVPP, HKVPA | ✓ | ✓ |
 | **TAN Method Selection**   | `selectTanMethod(tanMethodId)`                                       | Selects a TAN method by ID from available methods                               | -                          | ❌          | ❌               |
 | **TAN Media Selection**    | `selectTanMedia(tanMediaName)`                                       | Selects a specific TAN media device by name                                     | -                          | ❌          | ❌               |
 
@@ -365,6 +376,8 @@ For each account-specific transaction, the client provides corresponding `can*` 
 | `canGetElectronicStatements(account?: AccountRef)` | Checks if electronic account statements fetching is supported   |
 | `canTransfer(account?: AccountRef)`                | Checks if SEPA credit transfers are supported                   |
 | `canBatchTransfer(account?: AccountRef)`           | Checks if collective SEPA credit transfers (HKCCM) are supported |
+| `canInstantTransfer(account?: AccountRef)`         | Checks if SEPA Instant Payments (HKIPZ) are supported           |
+| `canInstantBatchTransfer(account?: AccountRef)`    | Checks if collective SEPA Instant Payments (HKIPM) are supported |
 
 ### Transaction Parameters
 
@@ -426,7 +439,7 @@ A transfer can also stop for the user's decision on the Verification of Payee re
 
 - Only FinTS 3.0 is supported (older versions may not work)
 - Only PIN/TAN security is supported (including decoupled TAN methods)
-- Payments are SEPA credit transfers executed as soon as possible, single (HKCCS) or collective (HKCCM); instant payments (HKIPZ), scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
+- Payments are SEPA credit transfers executed as soon as possible, single or collective, standard (HKCCS, HKCCM) or instant (HKIPZ, HKIPM); scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
 
 Implementing further transactions should be straight forward and contributions are highly appreciated
 

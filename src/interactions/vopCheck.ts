@@ -52,6 +52,13 @@ export interface VopResult {
  * authentication needed, 3091 no HKVPA needed, 3945 the approval was voided
  */
 const FLOW_CODES = [3076, 3091, 3945] as const;
+
+/**
+ * 0025 "Keine Namensabweichung": an Atruvia bank answered a poll with it and a HIVPP
+ * whose single result was empty (observed 2026-12-03). Read as a match beside the other
+ * sources; where one of them deviates, the deviation wins.
+ */
+const NO_DEVIATION = 25;
 export type FlowCode = (typeof FLOW_CODES)[number];
 
 /**
@@ -82,6 +89,8 @@ export class VopCheck {
 	/** Whether the latest HIVPP that carried a result carried a report */
 	private reported = false;
 	private notice?: string;
+	/** 0025 "Keine Namensabweichung" in an answer of this check: a match where HIVPP has none */
+	private noDeviation = false;
 
 	/**
 	 * Takes in an answer of this check: the codes that steer what follows, and what its
@@ -97,6 +106,7 @@ export class VopCheck {
 		}
 
 		this.touchdownPoint = touchdownPoint;
+		this.noDeviation ||= message.hasReturnCode(NO_DEVIATION);
 
 		if (!hivpp) {
 			return;
@@ -178,6 +188,7 @@ export class VopCheck {
 				this.reported ? reports : [],
 				this.notice,
 				noticeStructured,
+				this.noDeviation,
 			);
 		} catch (error) {
 			return `${(error as Error).message}.`;
@@ -442,10 +453,13 @@ function interpretVopResult(
 	reports: PaymentStatusReport[],
 	notice: string | undefined,
 	noticeStructured: boolean,
+	noDeviation = false,
 ): VopResult {
 	const combined = combineReports(reports);
 	const report = combined?.report;
-	const codes = [single?.result, combined?.status].filter((code): code is string => !!code);
+	const codes = [single?.result, combined?.status, noDeviation ? 'RCVC' : undefined].filter(
+		(code): code is string => !!code,
+	);
 
 	for (const code of codes) {
 		if (!(code in VOP_RESULTS)) {

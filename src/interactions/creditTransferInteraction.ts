@@ -272,6 +272,11 @@ function findHivpp(message: Message): HIVPPSegment | undefined {
 	return segments.find((segment) => segment.vopId !== undefined) ?? segments[0];
 }
 
+/** Whether a HIVPP brings a result: a single result or (part of) a payment status report */
+function carriesResult(hivpp: HIVPPSegment): boolean {
+	return !!hivpp.singleResult || !!hivpp.paymentStatusReport;
+}
+
 function withoutTan(response: ClientResponse): ClientResponse {
 	const {
 		tanReference: _reference,
@@ -570,7 +575,7 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 			return { stop: 'The bank answered without a Verification of Payee result.' };
 		}
 
-		if (hivpp.vopId === undefined) {
+		if (hivpp.vopId === undefined || (order.check.canPoll() && !carriesResult(hivpp))) {
 			// Atruvia banks check asynchronously: polling ID, touchdown point (3040) and
 			// code 3905 instead of a challenge (observed there, reported in python-fints
 			// PR #223). A TAN request before the result is complete is not expected.
@@ -653,9 +658,14 @@ export class VopPollInteraction extends TransferOrderInteraction {
 		const check = this.order.check;
 		check.take(message, hivpp, this.order.evidence.touchdownPoint);
 
-		if (hivpp.vopId === undefined) {
-			// The VoP ID comes with the final part of the result (C.10.7.1.1)
-			return check.canPoll() ? 'poll' : { stop: NO_VOP_ID };
+		// The VoP ID comes with the final part of the result (C.10.7.1.1); an Atruvia bank
+		// may give it with the first answer and leave it out of the poll's (observed 2026-12-03)
+		if (check.canPoll() && (hivpp.vopId === undefined || !carriesResult(hivpp))) {
+			return 'poll';
+		}
+
+		if (check.vopId === undefined) {
+			return { stop: NO_VOP_ID };
 		}
 
 		const result = this.order.readResult();

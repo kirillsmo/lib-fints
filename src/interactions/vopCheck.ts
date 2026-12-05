@@ -55,8 +55,9 @@ const FLOW_CODES = [3076, 3091, 3945] as const;
 
 /**
  * 0025 "Keine Namensabweichung": an Atruvia bank answered a poll with it and a HIVPP
- * whose single result was empty (observed 2026-12-03). Read as a match beside the other
- * sources; where one of them deviates, the deviation wins.
+ * whose single result was empty (observed 2026-12-03). Read as a match where nothing else
+ * gives a result; where another source deviates, the sources disagree and the check stops
+ * (the same bank answered 0025 beside a report naming a deviation, observed 2026-12-03).
  */
 const NO_DEVIATION = 25;
 export type FlowCode = (typeof FLOW_CODES)[number];
@@ -307,6 +308,12 @@ function unknownResult(code: string): Error {
 	return new Error(`The bank reported the unknown Verification of Payee result '${code}'`);
 }
 
+function noDeviationContradicted(): Error {
+	return new Error(
+		'The bank answered that the name does not deviate (0025), but its result names a deviation',
+	);
+}
+
 function contradiction(): Error {
 	return new Error('The payment status report contradicts itself');
 }
@@ -331,6 +338,8 @@ function reportStatus(report: PaymentStatusReport): string | undefined {
 	const listed = report.transactions
 		.map((transaction) => transaction.status)
 		.filter((code): code is string => !!code);
+	// A code counted zero times is a label of the tally, not a result: an Atruvia bank lists
+	// all four codes there, zero beside each but the result (observed 2026-12-03)
 	const countSets = [report.groupStatusCounts, report.paymentInfoStatusCounts]
 		.map((counts) => counts.filter((entry) => entry.count > 0))
 		.filter((counts) => counts.length);
@@ -457,9 +466,7 @@ function interpretVopResult(
 ): VopResult {
 	const combined = combineReports(reports);
 	const report = combined?.report;
-	const codes = [single?.result, combined?.status, noDeviation ? 'RCVC' : undefined].filter(
-		(code): code is string => !!code,
-	);
+	const codes = [single?.result, combined?.status].filter((code): code is string => !!code);
 
 	for (const code of codes) {
 		if (!(code in VOP_RESULTS)) {
@@ -467,9 +474,15 @@ function interpretVopResult(
 		}
 	}
 
-	const code = codes.length
+	const reported = codes.length
 		? ((codes.find((c) => c !== 'RCVC') ?? 'RCVC') as VopResultCode)
 		: undefined;
+
+	if (noDeviation && reported !== undefined && reported !== 'RCVC') {
+		throw noDeviationContradicted();
+	}
+
+	const code = reported ?? (noDeviation ? 'RCVC' : undefined);
 	const transaction =
 		report?.transactions.find((t) => t.status === code) ?? report?.transactions[0];
 

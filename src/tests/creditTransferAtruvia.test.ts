@@ -201,8 +201,27 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 		expect(bank.sent[3].findSegment<HKVPASegment>('HKVPA')?.vopId).toBe('FIRSTID');
 	});
 
-	it('takes the deviation where 0025 and the report disagree', async () => {
-		bank.responses.push(initOk(), open(), polled('RVNM'));
+	it('stops where 0025 and the report disagree, and asks the caller nothing', async () => {
+		bank.responses.push(initOk(), open(), polled('RVNM'), endOk());
+
+		const response = await client.transfer(ACCOUNT, TRANSFER);
+
+		expect(response).toMatchObject({ success: false, requiresVopConfirmation: false });
+		expect(response.failureReason).toMatch(/0025/);
+		expect(sentOrders().slice(3)).toEqual([['HKEND']]);
+	});
+
+	it('takes the deviation the report names when the bank says nothing of 0025', async () => {
+		const report = measuredReport('RVNM');
+		bank.responses.push(
+			initOk(),
+			open(),
+			answer(
+				"HIRMG:2:2+0010::Nachricht entgegengenommen.'",
+				hirms(3, '0020::Auftrag ausgefuehrt.'),
+				`HIVPP:5:1:3+@6@VOPID1+++${REPORT_FORMAT}+@${report.length}@${report}'`,
+			),
+		);
 
 		const response = await client.transfer(ACCOUNT, TRANSFER);
 

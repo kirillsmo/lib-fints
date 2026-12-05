@@ -15,11 +15,13 @@ export * from './electronicStatement.js';
 export * from './httpClient.js';
 export type { AccountBalanceResponse } from './interactions/balanceInteraction.js';
 export type { CreditCardStatementResponse } from './interactions/creditcardStatementInteraction.js';
-export type {
-	TransferKind,
-	TransferResponse,
-	VopResult,
-	VopResultCode,
+export {
+	isCollective,
+	type TransferKind,
+	type TransferResponse,
+	type VopResult,
+	type VopResultCode,
+	type VopTransactionResult,
 } from './interactions/creditTransferInteraction.js';
 export type { ClientResponse, StatementResponse } from './interactions/customerInteraction.js';
 export type {

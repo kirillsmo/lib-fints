@@ -23,6 +23,8 @@ export const bank = {
 	orderMessageId: '',
 	paymentInfoId: '',
 };
+/** The transfer orders: the message reference of the latest one sent is kept */
+const ORDER_IDS = ['HKCCS', 'HKCCM', 'HKIPZ', 'HKIPM'];
 export const ORDER_MESSAGE_ID = 'ORDER-MESSAGE-ID-OF-THE-TRANSFER';
 /** The payment information ID in a pain.002 of the tests, for that of the latest pain.001 */
 export const PAYMENT_INFO_ID = 'PMT-1';
@@ -38,11 +40,13 @@ export class MockHttpClient {
 	async sendMessage(message: CustomerMessage) {
 		message.encode();
 		bank.sent.push(message);
-		const order = message.segments.find((segment) => segment.header.segId === 'HKCCS') as
+		const order = message.segments.find((segment) => ORDER_IDS.includes(segment.header.segId)) as
 			| HKCCSSegment
 			| undefined;
 		bank.orderMessageId =
 			/<MsgId>([^<]*)<\/MsgId>/.exec(order?.sepaPainMessage ?? '')?.[1] ?? bank.orderMessageId;
+		bank.paymentInfoId =
+			/<PmtInfId>([^<]*)<\/PmtInfId>/.exec(order?.sepaPainMessage ?? '')?.[1] ?? bank.paymentInfoId;
 
 		const response = bank.responses.shift();
 

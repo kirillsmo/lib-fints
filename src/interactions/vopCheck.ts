@@ -40,12 +40,28 @@ export interface VopResult {
 	/** All additional information lines of the payment status report */
 	reasons: string[];
 	/**
+	 * The result of each transfer of the order, by its end-to-end reference: one for a
+	 * single transfer, one per transfer of a collective order, whose `result` is then the
+	 * worst of them (a match only when every transfer matches)
+	 */
+	transactions?: VopTransactionResult[];
+	/**
 	 * The pain.002 report, when the bank sent one. When the bank delivers a report in
 	 * parts and the last one gives the transaction only as a count, the transaction and
 	 * the reason lines of the part that detailed it are included.
 	 */
 	paymentStatusReport?: PaymentStatusReport;
 }
+
+/**
+ * The result of the check of one transfer of an order
+ */
+export type VopTransactionResult = Pick<
+	VopResult,
+	'result' | 'code' | 'iban' | 'suggestedName' | 'notApplicableReason'
+> & {
+	endToEndId: string;
+};
 
 /**
  * The codes that steer what follows a check (DK VoP specification E.8.1): 3076 no strong
@@ -184,6 +200,18 @@ export class VopCheck {
 				return foreign;
 			}
 
+			if (order.transactions.length > 1) {
+				this.result = interpretCollectiveResult(
+					order,
+					this.single,
+					this.reported ? reports : [],
+					this.notice,
+					noticeStructured,
+					this.noDeviation,
+				);
+				return this.result;
+			}
+
 			result = interpretVopResult(
 				this.single,
 				this.reported ? reports : [],
@@ -199,12 +227,23 @@ export class VopCheck {
 			return 'The Verification of Payee result is for another IBAN than the transfer.';
 		}
 
+		const { code, iban, suggestedName, notApplicableReason } = result;
+		result.transactions = [
+			{
+				endToEndId: order.endToEndId,
+				result: result.result,
+				code,
+				iban,
+				suggestedName,
+				notApplicableReason,
+			},
+		];
 		this.result = result;
 		return result;
 	}
 }
 
-function sameIban(iban: string, order: Pain001Message): boolean {
+function sameIban(iban: string, order: Pick<Pain001Message, 'creditorIban'>): boolean {
 	return iban.replace(/\s+/g, '').toUpperCase() === order.creditorIban;
 }
 
@@ -229,28 +268,48 @@ function checkReport(report: PaymentStatusReport, order: Pain001Message): string
 
 	const counts = [report.originalTransactionCount, ...blocks.map((b) => b.transactionCount)];
 	const sums = [report.originalControlSum, ...blocks.map((block) => block.controlSum)];
+	const ordered = order.transactions;
 
 	if (
 		blocks.length > 1 ||
-		transactions.length > 1 ||
-		counts.some((count) => count !== undefined && count !== 1) ||
+		transactions.length > ordered.length ||
+		counts.some((count) => count !== undefined && count !== ordered.length) ||
 		sums.some((sum) => sum !== undefined && Number(sum) !== Number(order.controlSum))
 	) {
 		return 'The Verification of Payee result is for other payments than the transfer.';
 	}
 
-	if (transactions.some((t) => t.endToEndId !== undefined && t.endToEndId !== order.endToEndId)) {
+	// The transfer of the order each entry is about: by its end-to-end reference, else any
+	const about = (t: PaymentTransactionStatus) =>
+		t.endToEndId === undefined
+			? ordered
+			: ordered.filter((transfer) => transfer.endToEndId === t.endToEndId);
+
+	if (transactions.some((t) => about(t).length === 0)) {
 		return 'The Verification of Payee result is for another payment than the transfer.';
 	}
 
-	if (transactions.some((t) => t.creditorIban && !sameIban(t.creditorIban, order))) {
+	if (
+		transactions.some(
+			(t) =>
+				t.creditorIban && !about(t).some((transfer) => sameIban(t.creditorIban ?? '', transfer)),
+		)
+	) {
 		return 'The Verification of Payee result is for another IBAN than the transfer.';
 	}
 
 	const normalizeName = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase();
-	const names = transactions.map((t) => t.creditorName).filter((name): name is string => !!name);
 
-	if (names.some((name) => normalizeName(name) !== normalizeName(order.creditorName))) {
+	if (
+		transactions.some(
+			(t) =>
+				t.creditorName &&
+				!about(t).some(
+					(transfer) =>
+						normalizeName(transfer.creditorName) === normalizeName(t.creditorName ?? ''),
+				),
+		)
+	) {
 		return 'The Verification of Payee result is for another payee name than the transfer.';
 	}
 
@@ -525,4 +584,111 @@ function decodeReport(bytes: string): string {
 	return Buffer.from(bytes, 'latin1')
 		.toString('utf8')
 		.replace(/^\uFEFF/, '');
+}
+
+/** The deviations, the worst first: what a collective order's result is when not all match */
+const WORST_FIRST: VopResultCode[] = ['RVNM', 'RVNA', 'RVMC'];
+
+/**
+ * Reads the result of a check of a collective order from the latest complete report, strictly:
+ * one entry per transfer, named by its end-to-end reference, every count and aggregate status
+ * in agreement with them. A report that names no transfer stands for all of them only with a
+ * match; without a report, 0025 is a match for every transfer.
+ * @throws Error when the report does not name one result for each transfer, contradicts
+ * itself, or names a deviation beside 0025
+ */
+function interpretCollectiveResult(
+	order: Pain001Message,
+	single: HIVPPSegment['singleResult'],
+	reports: PaymentStatusReport[],
+	notice: string | undefined,
+	noticeStructured: boolean,
+	noDeviation: boolean,
+): VopResult {
+	if (single) {
+		throw new Error('The bank sent the result of a single transfer for a collective order');
+	}
+
+	const latest = reports.at(-1);
+	const statuses = new Map<string, PaymentTransactionStatus>();
+
+	for (const transaction of latest?.transactions ?? []) {
+		const status = transaction.status ?? '';
+
+		if (!(status in VOP_RESULTS)) {
+			throw unknownResult(status);
+		}
+
+		if (transaction.endToEndId === undefined || statuses.has(transaction.endToEndId)) {
+			throw new Error('The payment status report does not name the transfer of each result');
+		}
+
+		statuses.set(transaction.endToEndId, transaction);
+	}
+
+	const aggregates = latest
+		? [latest.paymentInfoStatus, latest.groupStatus].filter((code): code is string => !!code)
+		: [];
+	const codes = order.transactions.map(({ endToEndId }): VopResultCode | undefined => {
+		const listed = statuses.get(endToEndId)?.status as VopResultCode | undefined;
+		const reported =
+			listed ?? (statuses.size === 0 && aggregates[0] === 'RCVC' ? 'RCVC' : undefined);
+		return reported ?? (noDeviation && !latest ? 'RCVC' : undefined);
+	});
+
+	if (codes.some((code) => code === undefined)) {
+		throw new Error('The payment status report does not name a result for every transfer');
+	}
+
+	const allMatch = codes.every((code) => code === 'RCVC');
+
+	if (noDeviation && !allMatch) {
+		throw noDeviationContradicted();
+	}
+
+	for (const code of aggregates) {
+		if (!(code in AGGREGATE_CODES) || (code === 'RCVC') !== allMatch || code === 'PDNG') {
+			throw contradiction();
+		}
+	}
+
+	for (const counts of [latest?.groupStatusCounts ?? [], latest?.paymentInfoStatusCounts ?? []]) {
+		for (const { status, count } of counts) {
+			if (codes.filter((code) => code === status).length !== count) {
+				throw contradiction();
+			}
+		}
+	}
+
+	const transactions: VopTransactionResult[] = order.transactions.map((transfer, index) => {
+		const code = codes[index] as VopResultCode;
+		const listed = statuses.get(transfer.endToEndId);
+		return {
+			endToEndId: transfer.endToEndId,
+			result: VOP_RESULTS[code],
+			code,
+			iban: listed?.creditorIban ?? transfer.creditorIban,
+			suggestedName: code === 'RVMC' ? suggestedNameOf(listed) : undefined,
+			notApplicableReason: code === 'RVNA' ? listed?.reasonCode : undefined,
+		};
+	});
+	const worst = allMatch
+		? 'RCVC'
+		: (WORST_FIRST.find((code) => codes.includes(code)) as VopResultCode);
+
+	return {
+		result: VOP_RESULTS[worst],
+		code: worst,
+		notice,
+		noticeStructured,
+		reasons: latest
+			? [
+					...latest.groupReasons,
+					...latest.paymentInfoReasons,
+					...latest.transactions.flatMap((t) => t.reasons),
+				]
+			: [],
+		paymentStatusReport: latest,
+		transactions,
+	};
 }

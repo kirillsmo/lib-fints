@@ -238,6 +238,33 @@ Things to know before using it:
 
 The transfer flow has been tested against mocked bank answers. The answers of one Atruvia bank (a Volksbank) to a single transfer, recorded with a prototype in December 2026, are replayed in the tests; this library itself has not yet sent an order to a bank. As observed there: the payee check result may come only by polling with `HKVPP` alone (never with `HKTAN`), the VoP ID with the first answer only, and a match as code 0025 beside the report; where 0025 and the report disagree, the transfer stops. The behaviour of other banks comes from the DK specification and from what other FinTS libraries report; reports from real banks are welcome.
 
+#### Collective transfers
+
+`batchTransfer(account, transfers, options?)` sends several transfers in one pain.001 as a collective order (`HKCCM`), approved once, behind `canBatchTransfer(account)`. It takes the same steps and gives the same responses as `transfer()`. Each transfer needs its own `endToEndId`, since the payee check reports each by it:
+
+```typescript
+if (client.canBatchTransfer(account)) {
+  let response = await client.batchTransfer(account, [
+    { name: 'Max Mustermann', iban: 'DE02120300000000202051', amount: 120, endToEndId: 'FEE-2026-11-1' },
+    { name: 'Erika Mustermann', iban: 'DE89370400440532013000', amount: 80, endToEndId: 'FEE-2026-11-2' },
+  ]);
+
+  if (response.requiresVopConfirmation) {
+    // one result per transfer; vop.result is a match only when every transfer matches
+    for (const t of response.vop?.transactions ?? []) {
+      console.log(t.endToEndId, t.result, t.suggestedName ?? '');
+    }
+  }
+}
+```
+
+- **Every payee is checked.** `vop.transactions` holds one result per transfer. A report that leaves a transfer out, names one twice, or whose counts or group status contradict the transfers stops the order before anything is confirmed.
+- **The bank's limits are checked before anything is sent.** These are the most transfers per order and whether single bookings are allowed (`HICCMS`), and the most transfers the payee check covers (`HIVPPS`). `getTransferParameters('HKCCM')` returns them for a preview. Where `HIVPPS` does not allow a collective order with one transfer, such an order is refused; send that transfer with `transfer()`.
+- **Single bookings.** `{ singleBookings: true }` asks the bank to book each transfer on its own line. The document then says `BtchBookg` false.
+- **Building the document yourself.** `buildCollectivePain001()` builds the document alone. `sendTransferOrder(account, { kind: 'HKCCM', painMessage, singleBookings? })` sends one the application built.
+
+Collective orders have not been sent to a bank with this library yet.
+
 #### What became of a transfer
 
 `response.answers` holds every code of the transfer's answers so far with the segment it is about (`segId`, and `tanFor` for an `HKTAN`), never the bank's text. `classifyTransferOutcome(response.answers)` reads them strictly:
@@ -248,7 +275,7 @@ The transfer flow has been tested against mocked bank answers. The answers of on
 
 #### Orders the application builds
 
-`sendTransferOrder(account, { kind: 'HKCCS', painMessage })` sends a pain.001 the application built, through the same steps and responses as `transfer()`. The document goes out unchanged. `readPain001()` reads it first and throws a `SepaValidationError` when it does not hold one payment information block, its counts or sums do not add up, its end-to-end references repeat, its debtor is not the account, or it asks for an execution date other than `1999-01-01` ("as soon as possible"; an Atruvia bank refused the day's own date with 9210).
+`sendTransferOrder(account, { kind, painMessage })` sends a pain.001 the application built, through the same steps and responses as `transfer()`. The document goes out unchanged. `readPain001()` reads it first and throws a `SepaValidationError` when it does not hold one payment information block, its counts or sums do not add up, its end-to-end references repeat, its debtor is not the account, or it asks for an execution date other than `1999-01-01` ("as soon as possible"; an Atruvia bank refused the day's own date with 9210).
 
 The pain.001 builder (`buildPain001()`) and the pain.002 parser (`parsePain002()`) are exported for applications that need them on their own.
 
@@ -320,7 +347,8 @@ The following table shows all transactions supported by the FinTSClient interfac
 | **Credit Card Statements** | `getCreditCardStatements(account: AccountRef, from?, to?)`            | Fetches credit card statements for credit card accounts                         | HKKKU, DKKKU               | ✓           | ✓                |
 | **Electronic Statements**  | `getElectronicStatements(account: AccountRef, options?)`              | Fetches the statement document from the electronic mailbox, usually a PDF       | HKEKA                      | ✓           | ✓                |
 | **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer)`             | Sends a SEPA credit transfer, executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKVPP, HKVPA        | ✓           | ✓                |
-| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Collective Transfer** | `batchTransfer(account: AccountRef, transfers: CreditTransfer[], options?)` | Sends several transfers approved once, with Verification of Payee for every payee (see [Collective transfers](#collective-transfers)) | HKCCM, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKVPP, HKVPA | ✓ | ✓ |
 | **TAN Method Selection**   | `selectTanMethod(tanMethodId)`                                       | Selects a TAN method by ID from available methods                               | -                          | ❌          | ❌               |
 | **TAN Media Selection**    | `selectTanMedia(tanMediaName)`                                       | Selects a specific TAN media device by name                                     | -                          | ❌          | ❌               |
 
@@ -336,6 +364,7 @@ For each account-specific transaction, the client provides corresponding `can*` 
 | `canGetCreditCardStatements(account?: AccountRef)` | Checks if credit card statements fetching is supported          |
 | `canGetElectronicStatements(account?: AccountRef)` | Checks if electronic account statements fetching is supported   |
 | `canTransfer(account?: AccountRef)`                | Checks if SEPA credit transfers are supported                   |
+| `canBatchTransfer(account?: AccountRef)`           | Checks if collective SEPA credit transfers (HKCCM) are supported |
 
 ### Transaction Parameters
 
@@ -397,7 +426,7 @@ A transfer can also stop for the user's decision on the Verification of Payee re
 
 - Only FinTS 3.0 is supported (older versions may not work)
 - Only PIN/TAN security is supported (including decoupled TAN methods)
-- The only payment is a single SEPA credit transfer executed as soon as possible; instant payments (HKIPZ), batch transfers (HKCCM), scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
+- Payments are SEPA credit transfers executed as soon as possible, single (HKCCS) or collective (HKCCM); instant payments (HKIPZ), scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
 
 Implementing further transactions should be straight forward and contributions are highly appreciated
 

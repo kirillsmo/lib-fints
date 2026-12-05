@@ -1,10 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import type { FinTSConfig } from '../config.js';
 import type { InternationalAccount } from '../dataGroups/InternationalAccount.js';
+import type { Money } from '../dataGroups/Money.js';
 import type { CustomerMessage, Message } from '../message.js';
 import type { Pain001Message } from '../pain001Builder.js';
 import type { Segment } from '../segment.js';
 import { HIVPP, type HIVPPSegment } from '../segments/HIVPP.js';
+import type { HKCCMSegment } from '../segments/HKCCM.js';
 import type { HKCCSSegment } from '../segments/HKCCS.js';
 import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
 import { HKVPP, type HKVPPSegment } from '../segments/HKVPP.js';
@@ -18,7 +20,12 @@ import {
 } from './transferOutcome.js';
 import { VopCheck, type VopResult } from './vopCheck.js';
 
-export { extractVopResult, type VopResult, type VopResultCode } from './vopCheck.js';
+export {
+	extractVopResult,
+	type VopResult,
+	type VopResultCode,
+	type VopTransactionResult,
+} from './vopCheck.js';
 
 /**
  * The response to a SEPA credit transfer step. The transfer is done only when
@@ -51,8 +58,13 @@ export interface TransferResponse extends ClientResponse {
 	answers: TransferAnswer[];
 }
 
-/** The transfer orders this library sends */
-export type TransferKind = 'HKCCS';
+/** The transfer orders this library sends: single and collective */
+export type TransferKind = 'HKCCS' | 'HKCCM';
+
+/** Whether an order carries several transfers, approved once */
+export function isCollective(kind: TransferKind): boolean {
+	return kind === 'HKCCM';
+}
 
 /**
  * What the bank's parameters say about Verification of Payee for the order
@@ -74,6 +86,9 @@ export type PreparedTransfer = {
 	account: InternationalAccount;
 	pain: Pain001Message;
 	orderVersion: number;
+	/** Collective orders: the control sum, and whether each transfer is booked on its own */
+	sum?: Money;
+	singleBookings?: boolean;
 	/** Absent when the bank does not require Verification of Payee for the order */
 	vopParameters?: VopParameters;
 };
@@ -93,7 +108,7 @@ const VOP_CODES = [3090, 3091, 3093];
 const NO_VOP_ID = 'The bank sent a Verification of Payee result without a VoP ID.';
 
 const UNANNOUNCED_CHECK =
-	'The bank reported a Verification of Payee its parameters do not announce for HKCCS; synchronize to update the bank parameters.';
+	'The bank reported a Verification of Payee its parameters do not announce for the order; synchronize to update the bank parameters.';
 
 /**
  * The state of one credit transfer across the messages of its dialog: the order, built
@@ -209,7 +224,8 @@ export class CreditTransferOrder {
 			return undefined;
 		}
 
-		const { code, iban, suggestedName, notApplicableReason, notice, reasons } = result;
+		const { code, iban, suggestedName, notApplicableReason, notice, reasons, transactions } =
+			result;
 		return JSON.stringify([
 			this.vopId,
 			result.result,
@@ -219,15 +235,17 @@ export class CreditTransferOrder {
 			notApplicableReason,
 			notice,
 			reasons,
+			transactions,
 		]);
 	}
 
 	/** The order segment, the same in every message that carries it */
-	createOrderSegment(): HKCCSSegment {
-		const { kind, orderVersion } = this.prepared;
+	createOrderSegment(): HKCCSSegment | HKCCMSegment {
+		const { kind, orderVersion, sum, singleBookings } = this.prepared;
 		return {
 			header: { segId: kind, segNr: 0, version: orderVersion },
 			account: this.account,
+			...(isCollective(kind) ? { sum, singleBookings } : {}),
 			sepaDescriptor: this.pain.descriptor,
 			sepaPainMessage: this.pain.bytes,
 		};
@@ -509,7 +527,7 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 }
 
 /**
- * Submits a SEPA credit transfer (HKCCS), with the Verification of Payee check
+ * Submits a SEPA credit transfer order (HKCCS or HKCCM), with the Verification of Payee check
  * request (HKVPP) in front of it when the bank requires one, or, as the confirm step,
  * sends the identical order again together with the authorisation (HKVPA) after the
  * caller has accepted the VoP result.
@@ -534,7 +552,7 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 
 	override needsTanSegment(tanRequired: boolean): boolean {
 		// HKVPP or HKVPA, HKTAN and the order always go together (DK VoP specification
-		// E.8.1 rules 1 and 4), whatever the BPD say about a TAN for HKCCS
+		// E.8.1 rules 1 and 4), whatever the BPD say about a TAN for the order
 		return tanRequired || !!this.order.vopParameters;
 	}
 
@@ -562,7 +580,7 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 	private evaluateSubmitWithoutVop(message: Message, base: ClientResponse): Proposal {
 		if (message.hasReturnCode(3945)) {
 			return {
-				stop: 'The bank asked for a Verification of Payee its parameters do not announce for HKCCS (3945).',
+				stop: 'The bank asked for a Verification of Payee its parameters do not announce for the order (3945).',
 			};
 		}
 

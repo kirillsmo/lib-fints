@@ -3,6 +3,7 @@ import type { CustomerMessage, Message } from '../message.js';
 import type { Segment } from '../segment.js';
 import { type Answer, HIRMG, type HIRMGSegment } from '../segments/HIRMG.js';
 import { HIRMS, type HIRMSSegment } from '../segments/HIRMS.js';
+import { HKCCM } from '../segments/HKCCM.js';
 import { HKCCS } from '../segments/HKCCS.js';
 import { HKTAN, type HKTANSegment } from '../segments/HKTAN.js';
 import { HKVPA } from '../segments/HKVPA.js';
@@ -146,7 +147,7 @@ const DUPLICATE = 9390;
 const ORDER_UNKNOWN_OR_EXECUTED = 9210;
 
 /** The transfer orders: a transfer dialog carries one of them */
-export const ORDER_IDS: readonly string[] = [HKCCS.Id];
+export const ORDER_IDS: readonly string[] = [HKCCS.Id, HKCCM.Id];
 
 const ROLES: Record<string, AnswerRole> = {
 	...Object.fromEntries(ORDER_IDS.map((segId) => [segId, 'payment' as const])),

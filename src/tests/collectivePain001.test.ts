@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildCollectivePain001, type CreditTransfer, PAIN_001_001_03 } from '../pain001Builder.js';
+import {
+	buildCollectivePain001,
+	buildPain001,
+	type CreditTransfer,
+	PAIN_001_001_03,
+} from '../pain001Builder.js';
 import { readPain001 } from '../pain001Reader.js';
 
 const DEBTOR = { name: 'Musterverein e.V.', iban: 'DE89370400440532013000' };
@@ -38,7 +43,18 @@ describe('buildCollectivePain001', () => {
 		});
 
 		expect(pain.xml).toContain('<BtchBookg>false</BtchBookg>');
-		expect(readPain001(pain.xml)).toEqual({ ...pain, instant: false });
+		expect(readPain001(pain.xml)).toEqual(pain);
+	});
+
+	it('marks an instant payment, and reads back as one', () => {
+		const pain = buildCollectivePain001(DEBTOR, TRANSFERS, undefined, { instant: true });
+
+		expect(pain.xml).toContain(
+			'<PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl><LclInstrm><Cd>INST</Cd></LclInstrm></PmtTpInf>',
+		);
+		expect(pain.instant).toBe(true);
+		expect(readPain001(pain.xml).instant).toBe(true);
+		expect(buildCollectivePain001(DEBTOR, TRANSFERS).xml).not.toContain('INST');
 	});
 
 	it('refuses transfers without an end-to-end reference of their own, naming the transfer', () => {
@@ -70,5 +86,14 @@ describe('buildCollectivePain001', () => {
 		expect(() =>
 			buildCollectivePain001(DEBTOR, [large, { ...large, endToEndId: 'E2E-2' }]),
 		).toThrow(expect.objectContaining({ field: 'amount' }));
+	});
+});
+
+describe('buildPain001 for an instant payment', () => {
+	it('marks the single transfer as instant', () => {
+		const pain = buildPain001(DEBTOR, TRANSFERS[0], undefined, undefined, { instant: true });
+
+		expect(pain.xml).toContain('<LclInstrm><Cd>INST</Cd></LclInstrm>');
+		expect(readPain001(pain.xml)).toEqual(pain);
 	});
 });

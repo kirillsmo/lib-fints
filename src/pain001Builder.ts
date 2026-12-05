@@ -277,6 +277,7 @@ export function normalizeBic(
  * @param transfer the payee, amount and references
  * @param descriptor the schema to write, see selectPain001Format
  * @param now the creation time written into the group header
+ * @param options `instant` for an instant payment (HKIPZ)
  * @throws SepaValidationError when a value cannot go into the document as given
  */
 export function buildPain001(
@@ -284,20 +285,28 @@ export function buildPain001(
 	transfer: CreditTransfer,
 	descriptor: string = PAIN_001_001_09,
 	now: Date = new Date(),
+	options: Pain001Options = {},
 ): Pain001Message {
 	if (!transfer || typeof transfer !== 'object') {
 		throw new SepaValidationError('transfer', 'transfer must be provided');
 	}
 
-	return buildDocument(debtor, [transfer], descriptor, {}, now);
+	return buildDocument(debtor, [transfer], descriptor, { instant: options.instant }, now);
 }
+
+/**
+ * @property instant mark the document as an instant payment (LclInstrm INST), for HKIPZ or HKIPM
+ */
+export type Pain001Options = {
+	instant?: boolean;
+};
 
 /**
  * How the transfers of a collective pain.001 go
  * @property batchBooking whether the bank books them as one line (BtchBookg); left to the
  * bank when omitted
  */
-export type CollectivePain001Options = {
+export type CollectivePain001Options = Pain001Options & {
 	batchBooking?: boolean;
 };
 
@@ -416,7 +425,10 @@ function buildDocument(
 		(options.batchBooking === undefined ? '' : `<BtchBookg>${options.batchBooking}</BtchBookg>`) +
 		`<NbOfTxs>${count}</NbOfTxs>` +
 		`<CtrlSum>${controlSum}</CtrlSum>` +
-		'<PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl></PmtTpInf>' +
+		'<PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl>' +
+		// The DK's marking of an instant payment (DFÜ-Abkommen Anlage 3); not yet sent to a bank
+		(options.instant ? '<LclInstrm><Cd>INST</Cd></LclInstrm>' : '') +
+		'</PmtTpInf>' +
 		(isV09
 			? `<ReqdExctnDt><Dt>${EXECUTE_IMMEDIATELY}</Dt></ReqdExctnDt>`
 			: `<ReqdExctnDt>${EXECUTE_IMMEDIATELY}</ReqdExctnDt>`) +
@@ -464,6 +476,7 @@ function buildDocument(
 			creditorIban: transfer.iban,
 		})),
 		batchBooking: options.batchBooking,
+		instant: !!options.instant,
 	};
 }
 

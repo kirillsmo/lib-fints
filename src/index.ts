@@ -46,6 +46,7 @@ export {
 	PAIN_001_001_09,
 	type Pain001Debtor,
 	type Pain001Message,
+	type Pain001Options,
 	type Pain001Transaction,
 	SepaValidationError,
 } from './pain001Builder.js';

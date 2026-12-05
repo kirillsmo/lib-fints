@@ -240,11 +240,11 @@ The transfer flow has been tested against mocked bank answers. The answers of on
 
 #### Collective transfers
 
-`batchTransfer(account, transfers, options?)` sends several transfers in one pain.001 as a collective order (`HKCCM`), approved once, behind `canBatchTransfer(account)`. It takes the same steps and gives the same responses as `transfer()`. Each transfer needs its own `endToEndId`, since the payee check reports each by it:
+`transfer(account, transfers)` with an array sends the transfers in one pain.001 as a collective order (`HKCCM`), approved once, behind `canTransfer(account, 'HKCCM')`. It takes the same steps and gives the same responses as a single transfer. Each transfer needs its own `endToEndId`, since the payee check reports each by it:
 
 ```typescript
-if (client.canBatchTransfer(account)) {
-  let response = await client.batchTransfer(account, [
+if (client.canTransfer(account, 'HKCCM')) {
+  let response = await client.transfer(account, [
     { name: 'Max Mustermann', iban: 'DE02120300000000202051', amount: 120, endToEndId: 'FEE-2026-11-1' },
     { name: 'Erika Mustermann', iban: 'DE89370400440532013000', amount: 80, endToEndId: 'FEE-2026-11-2' },
   ]);
@@ -259,29 +259,24 @@ if (client.canBatchTransfer(account)) {
 ```
 
 - **Every payee is checked.** `vop.transactions` holds one result per transfer. A report that leaves a transfer out, names one twice, or whose counts or group status contradict the transfers stops the order before anything is confirmed.
-- **The bank's limits are checked before anything is sent.** These are the most transfers per order and whether single bookings are allowed (`HICCMS`), and the most transfers the payee check covers (`HIVPPS`). `getTransferParameters('HKCCM')` returns them for a preview. Where `HIVPPS` does not allow a collective order with one transfer, such an order is refused; send that transfer with `transfer()`.
-- **Single bookings.** `{ singleBookings: true }` asks the bank to book each transfer on its own line. The document then says `BtchBookg` false.
-- **Building the document yourself.** `buildCollectivePain001()` builds the document alone. `sendTransferOrder(account, { kind: 'HKCCM', painMessage, singleBookings? })` sends one the application built.
+- **The bank's limits are checked before anything is sent.** These are the most transfers per order and whether single bookings are allowed (`HICCMS`), and the most transfers the payee check covers (`HIVPPS`). `getTransferParameters('HKCCM')` returns them for a preview. Where `HIVPPS` does not allow a collective order with one transfer, such an order is refused; send that transfer on its own.
+- **Options.** `{ singleBookings: true }` asks the bank to book each transfer on its own line; the document then says `BtchBookg` false. `{ debtorName }` names the debtor.
 
 Collective orders have not been sent to a bank with this library yet.
 
 #### Instant payments
 
-`instantTransfer(account, transfer)` sends a SEPA Instant Payment (`HKIPZ`) behind `canInstantTransfer(account)`; `instantBatchTransfer(account, transfers, options?)` sends a collective one (`HKIPM`) behind `canInstantBatchTransfer(account)`, only where the bank lists `HKIPM`. They take the same steps and give the same responses as `transfer()` and `batchTransfer()`, the payee check included. The document is marked `LclInstrm` `INST`; `sendTransferOrder()` takes such a document only as `HKIPZ` or `HKIPM`, and those only with it.
+`transfer(account, transfer, { instant: true })` sends a SEPA Instant Payment (`HKIPZ`) behind `canTransfer(account, 'HKIPZ')`, with the same steps and responses, the payee check included. The document is marked `LclInstrm` `INST`.
 
-- **No silent fallback.** `HKIPZ` always says that the bank may not turn it into a standard transfer. Where the bank cannot execute it instantly (3270), the transfer ends with `success: false`; the 3270 is in `bankAnswers` and `answers`, and nothing else is sent.
-- **Final status.** Where the bank accepts the payment without a final status (3045), the call asks for it (`HKIPS`, under the reference of `HIIPZ`), waiting what `HIIPSS` asks before each request, at most 10 times. Status 7 is `success`. A rejecting status (2, 6, 8, 9) is `success: false`. No final status by then is `success: false` with `outcomeUncertain`. An `HKIPM` accepted with 3045 ends with `outcomeUncertain`; its status is not asked for.
-- `getTransferParameters('HKIPZ')` returns the formats the bank lists (`HIIPZS`, else `HISPAS`) and whether it answers status requests; `getTransferParameters('HKIPM')` returns `HIIPMS` as the bank sends it, unread.
+- **No silent fallback.** `HKIPZ` always says that the bank may not turn it into a standard transfer. Where the bank cannot execute it instantly (3270), the transfer ends with `success: false` and nothing else is sent.
+- **Final status.** Where the bank accepts the payment without a final status (3045), the transfer ends with `outcomeUncertain`: the status request (`HKIPS`) is not supported yet.
+- Collective instant payments (`HKIPM`) are not supported yet.
 
-The layouts of `HKIPZ` v2, `HIIPZ`, `HKIPS`, `HIIPS`, `HIIPSS` follow phpFinTS; `HKIPM` is assumed to be laid out as `HKCCM`. None of them has been sent to a bank with this library yet.
+The layout of `HKIPZ` v2 follows phpFinTS. Instant payments have not been sent to a bank with this library yet.
 
-#### What became of a transfer
+#### The bank's answers by segment
 
-`response.answers` holds every code of the transfer's answers so far with the segment it is about (`segId`, and `tanFor` for an `HKTAN`), never the bank's text. `classifyTransferOutcome(response.answers)` reads them strictly:
-
-- `sent`: 0020 to the order itself; for an instant payment accepted with 3045, status 7 alone (each status is an entry with code 0 and `paymentStatus`). Next to the order, `HKVPA` gets a 0020 of its own, which is not the order's (an Atruvia bank refused the order beside it).
-- `refused`: an error to the order before any receipt of it, 3270 included; for an instant payment accepted with 3045, a rejecting status.
-- `unclear`: anything else; check the account before sending the order again.
+`response.answers` holds every code of the transfer's answers so far with the segment it is about (`segId`, and `tanFor` for an `HKTAN`), never the bank's text. `aboutOrder` marks the answers to the order itself: next to the order, `HKVPA` gets a 0020 of its own, which is not the order's (an Atruvia bank refused the order beside it).
 
 #### Orders the application builds
 
@@ -334,6 +329,27 @@ The property `activeTanMedia` contains a list of the TAN media names you can use
 
 The `bankingInformation` is primarily obtained through the `synchronize()` calls as demonstrated above. However, it is possible that the banking information may have changed since the last synchronization call. To address this, the BPD and UPD are versioned, and with every transaction made, not just synchronizations, the currently used versions are provided to the bank. If any changes have occurred, the bank will send back new versions of the BPD and UPD respectively. This process is managed by the client, but it is essential to check the `bankingInformationUpdated` property, which is available in every response. This property indicates if there have been any changes, and it is important to persist the new version for future sessions. The most up-to-date version of the `bankingInformation` object can always be retrieved using `config.bankingInformation`.
 
+### Statements as the bank sent them
+
+Besides the parsed `statements`, a statement response carries `rawDocuments`: the documents exactly as the bank sent them. For CAMT that is one XML document per booking day (already decoded to a string), for MT940 the whole stream as one document. Each entry has the decoded `content` and the exact `bytes` of the bank, before any decoding, for archiving and hashing. For MT940 the stream the bank spread over several segments is joined into one document, so its bytes are the concatenation. Use them to run your own parser, to archive the original, or to treat downloaded and uploaded statements alike.
+
+```typescript
+const response = await client.getAccountStatements(account, from, to);
+for (const document of response.rawDocuments ?? []) {
+  // document.format is 'camt' or 'mt940', document.content the decoded text,
+  // document.bytes (Uint8Array) the bank's bytes
+  archive(document.format, document.bytes);
+}
+```
+
+If the built-in parser cannot process a statement, the response has `success: false` and an `error` (`message`, and the original error as `cause`) and `statements` is empty. `rawDocuments` is still there, so the original can be archived or parsed by your own code. Always check `response.success`.
+
+### Errors
+
+What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. A dialog that failed this way is ended; start a new one for the next call.
+
+Mistakes in how the library is used are thrown: missing or invalid configuration, calls in the wrong order (for example continuing a dialog that has ended), an unsupported transaction or account, and invalid data that cannot be encoded.
+
 ### Debugging
 
 If you need to debug issues and the `response.bankAnswers` don't provide enough information, you can enable debugging of messages with:
@@ -343,6 +359,18 @@ config.debugEnabled = true;
 ```
 
 This will print out all sent messages and received responses to the console in a structured format.
+
+### Timeout for requests to the bank
+
+By default a request waits for the bank's answer as long as the connection lasts. To give up on a bank that doesn't answer, set a timeout in milliseconds; it applies to every request of every client:
+
+```typescript
+import { HttpClient } from 'lib-fints';
+
+HttpClient.timeoutMs = 30_000;
+```
+
+A request that takes longer is aborted. Like every other communication failure it is reported as a response with `success: false` and an `error`, whose `cause` is the `TimeoutError`.
 
 ## Supported Transactions
 
@@ -356,10 +384,8 @@ The following table shows all transactions supported by the FinTSClient interfac
 | **Portfolio**              | `getPortfolio(account: AccountRef, currency?, priceQuality?, maxEntries?)` | Fetches securities portfolio information for depot accounts                  | HKWPD                      | ✓           | ✓                |
 | **Credit Card Statements** | `getCreditCardStatements(account: AccountRef, from?, to?)`            | Fetches credit card statements for credit card accounts                         | HKKKU, DKKKU               | ✓           | ✓                |
 | **Electronic Statements**  | `getElectronicStatements(account: AccountRef, options?)`              | Fetches the statement document from the electronic mailbox, usually a PDF       | HKEKA                      | ✓           | ✓                |
-| **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer)`             | Sends a SEPA credit transfer, executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKVPP, HKVPA        | ✓           | ✓                |
-| **SEPA Collective Transfer** | `batchTransfer(account: AccountRef, transfers: CreditTransfer[], options?)` | Sends several transfers approved once, with Verification of Payee for every payee (see [Collective transfers](#collective-transfers)) | HKCCM, HKVPP, HKVPA | ✓ | ✓ |
-| **SEPA Instant Payment**   | `instantTransfer(account: AccountRef, transfer: CreditTransfer)`, `instantBatchTransfer(account, transfers, options?)` | Sends an instant payment, single or collective, never converted into a standard transfer (see [Instant payments](#instant-payments)) | HKIPZ, HKIPM, HKIPS, HKVPP, HKVPA | ✓ | ✓ |
-| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKIPZ, HKIPM, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer \| CreditTransfer[], options?: TransferOptions)` | Sends a SEPA credit transfer, single, [collective](#collective-transfers) or [instant](#instant-payments), executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKCCM, HKIPZ, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKIPZ, HKVPP, HKVPA | ✓ | ✓ |
 | **TAN Method Selection**   | `selectTanMethod(tanMethodId)`                                       | Selects a TAN method by ID from available methods                               | -                          | ❌          | ❌               |
 | **TAN Media Selection**    | `selectTanMedia(tanMediaName)`                                       | Selects a specific TAN media device by name                                     | -                          | ❌          | ❌               |
 
@@ -374,10 +400,7 @@ For each account-specific transaction, the client provides corresponding `can*` 
 | `canGetPortfolio(account?: AccountRef)`            | Checks if portfolio information fetching is supported           |
 | `canGetCreditCardStatements(account?: AccountRef)` | Checks if credit card statements fetching is supported          |
 | `canGetElectronicStatements(account?: AccountRef)` | Checks if electronic account statements fetching is supported   |
-| `canTransfer(account?: AccountRef)`                | Checks if SEPA credit transfers are supported                   |
-| `canBatchTransfer(account?: AccountRef)`           | Checks if collective SEPA credit transfers (HKCCM) are supported |
-| `canInstantTransfer(account?: AccountRef)`         | Checks if SEPA Instant Payments (HKIPZ) are supported           |
-| `canInstantBatchTransfer(account?: AccountRef)`    | Checks if collective SEPA Instant Payments (HKIPM) are supported |
+| `canTransfer(account?: AccountRef, kind?: TransferKind)` | Checks if SEPA credit transfers (HKCCS, or the kind given: HKCCM, HKIPZ) are supported |
 
 ### Transaction Parameters
 
@@ -439,7 +462,7 @@ A transfer can also stop for the user's decision on the Verification of Payee re
 
 - Only FinTS 3.0 is supported (older versions may not work)
 - Only PIN/TAN security is supported (including decoupled TAN methods)
-- Payments are SEPA credit transfers executed as soon as possible, single or collective, standard (HKCCS, HKCCM) or instant (HKIPZ, HKIPM); scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
+- Payments are SEPA credit transfers executed as soon as possible, single (HKCCS), collective (HKCCM) or instant (HKIPZ); collective instant payments (HKIPM), the status request for instant payments (HKIPS), scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
 
 Implementing further transactions should be straight forward and contributions are highly appreciated
 

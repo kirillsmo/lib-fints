@@ -24,7 +24,7 @@ export const bank = {
 	paymentInfoId: '',
 };
 /** The transfer orders: the message reference of the latest one sent is kept */
-const ORDER_IDS = ['HKCCS', 'HKCCM', 'HKIPZ', 'HKIPM'];
+const ORDER_IDS = ['HKCCS', 'HKCCM', 'HKIPZ'];
 export const ORDER_MESSAGE_ID = 'ORDER-MESSAGE-ID-OF-THE-TRANSFER';
 /** The payment information ID in a pain.002 of the tests, for that of the latest pain.001 */
 export const PAYMENT_INFO_ID = 'PMT-1';
@@ -204,6 +204,24 @@ export const NO_HKVPA_NEEDED =
 	'3091::Namensabgleich ohne Abweichung, keine Bestaetigung erforderlich.';
 export const CHECK_RESULT = '3090::Bitte pruefen Sie das Ergebnis des Namensabgleichs.';
 export const APPROVAL_VOIDED = '3945::Freigabe kann nicht erteilt werden.';
+
+/** A check still running: a touchdown point for the poll, the approval held (3945) */
+export const checkPending = (hivpp = "HIVPP:5:1:3+'") =>
+	answer(
+		WARNINGS,
+		hirms(3, '3040::Es liegen weitere Informationen vor.:TP-1'),
+		"HIRMS:4:2:5+3905::Es wurde keine Challenge erzeugt.+3945::Freigabe ohne VOP-Bestaetigung nicht moeglich.'",
+		hivpp,
+	);
+
+/** The confirmation's answer: HKVPA's own 0020, the order's code if any, 3076 to HKTAN */
+export const confirmed = (orderCode?: string) =>
+	answer(
+		orderCode?.startsWith('9') ? "HIRMG:2:2+9050::Die Nachricht enthaelt Fehler.'" : OK,
+		"HIRMS:3:2:3+0020::Ausfuehrungsbestaetigung nach Namensabgleich erhalten.'",
+		...(orderCode ? [`HIRMS:4:2:4+${orderCode}'`] : []),
+		"HIRMS:5:2:5+3076::Starke Kundenauthentifizierung nicht notwendig.'",
+	);
 
 export const hitan = (reference = 'TAN-REF-1', process = '4') =>
 	`HITAN:6:7:5+${process}++${reference}+Bitte geben Sie die TAN ein.'`;

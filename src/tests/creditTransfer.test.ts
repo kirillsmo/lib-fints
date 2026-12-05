@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+import { BankCommunicationError } from '../bankCommunicationError.js';
 import { FinTSClient } from '../client.js';
 import { UpdUsage } from '../codes.js';
 import { FinTSConfig } from '../config.js';
@@ -2114,6 +2115,33 @@ describe('FinTSClient SEPA credit transfer', () => {
 				'connection reset',
 			);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
+			await expect(client.transferWithTan('TAN-REF-1', '123456')).rejects.toThrow(
+				/no transfer is waiting/,
+			);
+		});
+
+		it('handles an exchange the HTTP client reports as failed like a thrown connection error', async () => {
+			const lost = () => new BankCommunicationError('timeout', { cause: new Error('timed out') });
+			const tanRequested = () =>
+				answer(
+					WARNINGS,
+					hirms(3, NO_HKVPA_NEEDED),
+					hirms(5, TAN_REQUIRED),
+					hivppSingle('RCVC'),
+					hitan(),
+				);
+
+			// The bank accepted the order and only ending the dialog failed: still a success
+			bank.responses.push(initOk(), tanRequested(), tanAccepted(), lost());
+			await client.transfer(ACCOUNT, TRANSFER);
+			expect(await client.transferWithTan('TAN-REF-1', '123456')).toMatchObject({ success: true });
+
+			// The answer to the TAN is lost: the transfer is dropped, nothing is sent after it
+			bank.responses.push(initOk(), tanRequested(), lost());
+			bank.sent = [];
+			await client.transfer(ACCOUNT, TRANSFER);
+			await expect(client.transferWithTan('TAN-REF-1', '123456')).rejects.toThrow('timed out');
+			expect(bank.sent).toHaveLength(3);
 			await expect(client.transferWithTan('TAN-REF-1', '123456')).rejects.toThrow(
 				/no transfer is waiting/,
 			);

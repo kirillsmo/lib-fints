@@ -198,7 +198,10 @@ export function selectPain001Format(supportedSepaFormats?: string[]): string | u
  */
 export function listsFormat(listed: string, format: string): boolean {
 	const name = format.slice(format.lastIndexOf(':') + 1);
-	return new RegExp(`(^|[:.\\s])${name.replace(/\./g, '\\.')}(?![\\d_])`).test(listed);
+	return listed
+		.trim()
+		.replace(/\.xsd$/i, '')
+		.endsWith(name);
 }
 
 /**
@@ -295,7 +298,7 @@ export function buildPain001(
 }
 
 /**
- * @property instant mark the document as an instant payment (LclInstrm INST), for HKIPZ or HKIPM
+ * @property instant mark the document as an instant payment (LclInstrm INST), for HKIPZ
  */
 export type Pain001Options = {
 	instant?: boolean;

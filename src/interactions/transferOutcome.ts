@@ -36,8 +36,60 @@ type MessageKind =
 type SentMessage = {
 	msgNr: number;
 	kind: MessageKind;
-	segments: Map<number, { segId: string; role: AnswerRole }>;
+	segments: Map<number, { segId: string; role: AnswerRole; tanFor?: string }>;
 };
+
+/**
+ * One code of the bank's answer to a message of a transfer, with the segment of ours it is
+ * about. Codes and parameters only: no account, name or text of the bank.
+ */
+export type TransferAnswer = {
+	code: number;
+	params?: string[];
+	/** The segment the bank answered (HIRMS); absent for the message as a whole (HIRMG) */
+	segId?: string;
+	/** For an answer to HKTAN: the order that HKTAN is for */
+	tanFor?: string;
+	/**
+	 * Whether the answer is about the order itself: to the order segment, or to the HKTAN
+	 * for it in a message without the order. Never an answer to HKVPA: beside the order,
+	 * HKVPA gets a 0020 of its own (observed at an Atruvia bank, 2026-12-03).
+	 */
+	aboutOrder: boolean;
+	/** The number of the message it answers */
+	messageNumber: number;
+};
+
+/** sent: executed; refused: nothing of it can execute; unclear: check the account */
+export type TransferOutcome = 'sent' | 'refused' | 'unclear';
+
+/**
+ * What became of an order, by the answers about it alone, strictly: sent only with 0020
+ * to the order and no error to it after; refused with an error to the order and no 0010 to
+ * it before; unclear otherwise, an approval not given in time, a lost answer, 3091 with
+ * 3076, and a 0020 to HKVPA alone included.
+ * @param answers every answer of the transfer, as `TransferResponse.answers` has them
+ */
+export function classifyTransferOutcome(answers: readonly TransferAnswer[]): TransferOutcome {
+	const about = answers.filter((answer) => answer.aboutOrder);
+	let received = false;
+
+	for (const [index, answer] of about.entries()) {
+		if (answer.code === EXECUTED) {
+			return about.slice(index).some((later) => later.code >= STATUS_INDIFFERENT)
+				? 'unclear'
+				: 'sent';
+		}
+
+		if (answer.code >= STATUS_INDIFFERENT) {
+			return received ? 'unclear' : 'refused';
+		}
+
+		received ||= answer.code === RECEIVED;
+	}
+
+	return 'unclear';
+}
 
 /** The latest answer, as read against the message it answers */
 type CurrentAnswer = {
@@ -93,8 +145,11 @@ const DUPLICATE = 9390;
 /** "Auftrag existiert nicht bzw. wurde bereits ausgeführt" to HKVPA (DK VoP C.10.7.1.2) */
 const ORDER_UNKNOWN_OR_EXECUTED = 9210;
 
+/** The transfer orders: a transfer dialog carries one of them */
+export const ORDER_IDS: readonly string[] = [HKCCS.Id];
+
 const ROLES: Record<string, AnswerRole> = {
-	[HKCCS.Id]: 'payment',
+	...Object.fromEntries(ORDER_IDS.map((segId) => [segId, 'payment' as const])),
 	[HKVPP.Id]: 'check',
 	[HKVPA.Id]: 'authorization',
 };
@@ -125,6 +180,8 @@ const ROLES: Record<string, AnswerRole> = {
  */
 export class TransferEvidence {
 	private readonly sent: SentMessage[] = [];
+	/** Every answer recorded, in turn */
+	readonly answers: TransferAnswer[] = [];
 	private current?: CurrentAnswer;
 	private submissions = 0;
 	private continuations = 0;
@@ -162,7 +219,7 @@ export class TransferEvidence {
 		const hktan = segments.find((segment) => segment.header.segId === HKTAN.Id) as
 			| HKTANSegment
 			| undefined;
-		const kind: MessageKind = has(HKCCS.Id)
+		const kind: MessageKind = ORDER_IDS.some(has)
 			? has(HKVPA.Id)
 				? 'continuation'
 				: 'submission'
@@ -187,7 +244,11 @@ export class TransferEvidence {
 			segments: new Map(
 				segments.map((segment, index) => [
 					index + 1,
-					{ segId: segment.header.segId, role: roleOf(segment) },
+					{
+						segId: segment.header.segId,
+						role: roleOf(segment),
+						tanFor: segment.header.segId === HKTAN.Id ? (segment as HKTANSegment).segId : undefined,
+					},
 				]),
 			),
 		});
@@ -252,6 +313,30 @@ export class TransferEvidence {
 		];
 		const codes = answers.map((answer) => answer.code);
 		const carriesPayment = kind === 'submission' || kind === 'continuation';
+		this.answers.push(
+			...message.findAllSegments<HIRMGSegment>(HIRMG.Id).flatMap((hirmg) =>
+				hirmg.answers.map((answer) => ({
+					code: answer.code,
+					params: answer.params,
+					aboutOrder: false,
+					messageNumber: sent?.msgNr ?? 0,
+				})),
+			),
+			...message.findAllSegments<HIRMSSegment>(HIRMS.Id).flatMap((hirms) => {
+				const segment = sent?.segments.get(hirms.header.refSegNr ?? 0);
+				const tanForOrder = !!segment?.tanFor && ORDER_IDS.includes(segment.tanFor);
+				return hirms.answers.map((answer) => ({
+					code: answer.code,
+					params: answer.params,
+					segId: segment?.segId,
+					tanFor: segment?.tanFor,
+					aboutOrder:
+						segment?.role === 'payment' ||
+						(!carriesPayment && segment?.role === 'tan' && tanForOrder),
+					messageNumber: sent?.msgNr ?? 0,
+				}));
+			}),
+		);
 		const payment = answers.filter((answer) =>
 			carriesPayment
 				? answer.role === 'payment'

@@ -888,6 +888,7 @@ export class FinTSClient {
 				requiresVopConfirmation: false,
 				outcomeUncertain: true,
 				failureReason: reason,
+				answers: [...order.evidence.answers],
 			});
 		}
 
@@ -933,6 +934,7 @@ export class FinTSClient {
 			transferId: order.transferId,
 			endToEndId: order.pain.endToEndId,
 			outcomeUncertain: false,
+			answers: [...order.evidence.answers],
 		};
 
 		if (response.requiresTan && response.success && response.tanReference) {
@@ -962,6 +964,7 @@ export class FinTSClient {
 			transferId: order.transferId,
 			endToEndId: order.pain.endToEndId,
 			outcomeUncertain: true,
+			answers: [...order.evidence.answers],
 		};
 	}
 

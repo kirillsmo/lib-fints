@@ -10,7 +10,12 @@ import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
 import { HKVPP, type HKVPPSegment } from '../segments/HKVPP.js';
 import { HNHBK, type HNHBKSegment } from '../segments/HNHBK.js';
 import { type ClientResponse, CustomerOrderInteraction } from './customerInteraction.js';
-import { type Outcome, type Proposal, TransferEvidence } from './transferOutcome.js';
+import {
+	type Outcome,
+	type Proposal,
+	type TransferAnswer,
+	TransferEvidence,
+} from './transferOutcome.js';
 import { VopCheck, type VopResult } from './vopCheck.js';
 
 export { extractVopResult, type VopResult, type VopResultCode } from './vopCheck.js';
@@ -33,6 +38,8 @@ export { extractVopResult, type VopResult, type VopResultCode } from './vopCheck
  * authorisation) and a later step failed or timed out, it answered 9000, or it reported an
  * execution its other answers contradict. A receipt alone is no execution. Check the
  * account before sending it again.
+ * @property answers every code of the bank's answers to this transfer so far, each with the
+ * segment it is about, in turn; `classifyTransferOutcome()` reads them
  */
 export interface TransferResponse extends ClientResponse {
 	requiresVopConfirmation: boolean;
@@ -41,6 +48,7 @@ export interface TransferResponse extends ClientResponse {
 	endToEndId: string;
 	failureReason?: string;
 	outcomeUncertain: boolean;
+	answers: TransferAnswer[];
 }
 
 /**
@@ -489,6 +497,7 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 			transferId: this.order.transferId,
 			endToEndId: this.order.pain.endToEndId,
 			outcomeUncertain: false,
+			answers: [...this.order.evidence.answers],
 		};
 	}
 }

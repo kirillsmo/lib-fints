@@ -26,6 +26,11 @@ export type {
 	ElectronicStatementResponse,
 } from './interactions/electronicStatementInteraction.js';
 export type { PortfolioResponse } from './interactions/portfolioInteraction.js';
+export {
+	classifyTransferOutcome,
+	type TransferAnswer,
+	type TransferOutcome,
+} from './interactions/transferOutcome.js';
 export * from './message.js';
 export * from './mt535parser.js';
 export * from './mt940parser.js';

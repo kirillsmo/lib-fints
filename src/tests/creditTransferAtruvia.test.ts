@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
+import { classifyTransferOutcome } from '../interactions/transferOutcome.js';
 import type { HKCCSSegment } from '../segments/HKCCS.js';
 import type { HKVPASegment } from '../segments/HKVPA.js';
 import type { HKVPPSegment } from '../segments/HKVPP.js';
@@ -128,6 +129,13 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 
 		const response = await client.transfer(ACCOUNT, TRANSFER);
 
+		// The poll's 0020 is about HKVPP, not the order
+		expect(response.answers).toContainEqual({
+			code: 20,
+			segId: 'HKVPP',
+			aboutOrder: false,
+			messageNumber: 3,
+		});
 		expect(sentOrders()).toEqual([
 			['HKIDN', 'HKVVB', 'HKTAN'],
 			['HKVPP', 'HKCCS', 'HKTAN'],
@@ -160,6 +168,13 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 			bank.sent[1].findSegment<HKCCSSegment>('HKCCS')?.sepaPainMessage,
 		);
 		expect(done).toMatchObject({ success: false, outcomeUncertain: false });
+		expect(done.answers.filter((a) => a.messageNumber === 4)).toEqual([
+			{ code: 9050, aboutOrder: false, messageNumber: 4 },
+			{ code: 20, segId: 'HKVPA', aboutOrder: false, messageNumber: 4 },
+			{ code: 9210, segId: 'HKCCS', aboutOrder: true, messageNumber: 4 },
+			{ code: 3076, segId: 'HKTAN', tanFor: 'HKCCS', aboutOrder: false, messageNumber: 4 },
+		]);
+		expect(classifyTransferOutcome(done.answers)).toBe('refused');
 	});
 
 	it('reports the transfer executed on 0020 to the order', async () => {
@@ -170,6 +185,7 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 		const done = await client.confirmTransfer(response.transferId);
 
 		expect(done).toMatchObject({ success: true, requiresTan: false, outcomeUncertain: false });
+		expect(classifyTransferOutcome(done.answers)).toBe('sent');
 	});
 
 	it('leaves the outcome open where only HKVPA got its 0020', async () => {
@@ -180,6 +196,7 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 		const done = await client.confirmTransfer(response.transferId);
 
 		expect(done).toMatchObject({ success: false, outcomeUncertain: true });
+		expect(classifyTransferOutcome(done.answers)).toBe('unclear');
 	});
 
 	it('takes 0025 for a match where the poll’s HIVPP has no result, with the VoP ID of the first answer', async () => {

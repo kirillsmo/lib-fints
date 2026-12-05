@@ -5,7 +5,7 @@ import type { CustomerMessage, Message } from '../message.js';
 import type { Pain001Message } from '../pain001Builder.js';
 import type { Segment } from '../segment.js';
 import { HIVPP, type HIVPPSegment } from '../segments/HIVPP.js';
-import { HKCCS, type HKCCSSegment } from '../segments/HKCCS.js';
+import type { HKCCSSegment } from '../segments/HKCCS.js';
 import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
 import { HKVPP, type HKVPPSegment } from '../segments/HKVPP.js';
 import { HNHBK, type HNHBKSegment } from '../segments/HNHBK.js';
@@ -51,8 +51,11 @@ export interface TransferResponse extends ClientResponse {
 	answers: TransferAnswer[];
 }
 
+/** The transfer orders this library sends */
+export type TransferKind = 'HKCCS';
+
 /**
- * What the bank's parameters say about Verification of Payee for HKCCS
+ * What the bank's parameters say about Verification of Payee for the order
  */
 export type VopParameters = {
 	/** The pain.002 formats to ask for, as HIVPPS lists them */
@@ -64,13 +67,14 @@ export type VopParameters = {
 
 /**
  * The order as built from the banking information: the account, the pain.001 and what
- * the bank's parameters say about HKCCS and Verification of Payee
+ * the bank's parameters say about the order and Verification of Payee
  */
 export type PreparedTransfer = {
+	kind: TransferKind;
 	account: InternationalAccount;
 	pain: Pain001Message;
-	hkccsVersion: number;
-	/** Absent when the bank does not require Verification of Payee for HKCCS */
+	orderVersion: number;
+	/** Absent when the bank does not require Verification of Payee for the order */
 	vopParameters?: VopParameters;
 };
 
@@ -140,8 +144,8 @@ export class CreditTransferOrder {
 		return this.prepared.pain;
 	}
 
-	get hkccsVersion(): number {
-		return this.prepared.hkccsVersion;
+	get kind(): TransferKind {
+		return this.prepared.kind;
 	}
 
 	get vopParameters(): VopParameters | undefined {
@@ -218,9 +222,11 @@ export class CreditTransferOrder {
 		]);
 	}
 
-	createHkccs(): HKCCSSegment {
+	/** The order segment, the same in every message that carries it */
+	createOrderSegment(): HKCCSSegment {
+		const { kind, orderVersion } = this.prepared;
 		return {
-			header: { segId: HKCCS.Id, segNr: 0, version: this.hkccsVersion },
+			header: { segId: kind, segNr: 0, version: orderVersion },
 			account: this.account,
 			sepaDescriptor: this.pain.descriptor,
 			sepaPainMessage: this.pain.bytes,
@@ -513,17 +519,17 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 		order: CreditTransferOrder,
 		public step: 'submit' | 'confirm',
 	) {
-		super(HKCCS.Id, order);
+		super(order.kind, order);
 	}
 
 	protected createSegments(_config: FinTSConfig): Segment[] {
 		if (this.step === 'confirm') {
-			return [this.order.createHkvpa(), this.order.createHkccs()];
+			return [this.order.createHkvpa(), this.order.createOrderSegment()];
 		}
 
 		this.order.prepare();
-		const hkccs = this.order.createHkccs();
-		return this.order.vopParameters ? [this.order.createHkvpp(), hkccs] : [hkccs];
+		const order = this.order.createOrderSegment();
+		return this.order.vopParameters ? [this.order.createHkvpp(), order] : [order];
 	}
 
 	override needsTanSegment(tanRequired: boolean): boolean {

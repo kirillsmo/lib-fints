@@ -10,8 +10,12 @@ export const PAIN_001_001_03 = 'urn:iso:std:iso:20022:tech:xsd:pain.001.001.03';
  */
 const SUPPORTED_FORMATS = [PAIN_001_001_09, PAIN_001_001_03];
 
-/** The requested execution date that means "as soon as possible" (FinTS C.10.2.1) */
-const EXECUTE_IMMEDIATELY = '1999-01-01';
+/**
+ * The requested execution date that means "as soon as possible" (FinTS C.10.2.1). With the
+ * day's own date an Atruvia bank refused HKCCS: 9210 "execution date not allowed" (observed
+ * 2026-12-03).
+ */
+export const EXECUTE_IMMEDIATELY = '1999-01-01';
 
 /** The highest amount a SEPA credit transfer may carry (EPC rulebook) */
 const MAX_AMOUNT = 999999999.99;
@@ -112,7 +116,21 @@ export type Pain001Debtor = {
 };
 
 /**
- * A pain.001 document ready for HKCCS
+ * One transfer of a pain.001 (CdtTrfTxInf), as the document carries it
+ */
+export type Pain001Transaction = {
+	endToEndId: string;
+	/** The amount as the document writes it, such as 0.01 */
+	amount: string;
+	/** The payee name: the name Verification of Payee checks */
+	creditorName: string;
+	/** Without spaces and in capitals */
+	creditorIban: string;
+};
+
+/**
+ * A pain.001 document ready for a transfer order. The single payee fields are those of its
+ * first transfer.
  */
 export type Pain001Message = {
 	/** The schema URN, HKCCS's SEPA descriptor */
@@ -131,6 +149,12 @@ export type Pain001Message = {
 	creditorIban: string;
 	/** The payee name as the document carries it */
 	creditorName: string;
+	/** The debtor IBAN as the document carries it, without spaces and in capitals */
+	debtorIban: string;
+	/** Every transfer of the document, in its order */
+	transactions: Pain001Transaction[];
+	/** Whether the document asks for an instant payment (LclInstrm INST) */
+	instant?: boolean;
 };
 
 /**
@@ -340,6 +364,8 @@ export function buildPain001(
 		endToEndId,
 		creditorIban: iban,
 		creditorName: name,
+		debtorIban,
+		transactions: [{ endToEndId, amount, creditorName: name, creditorIban: iban }],
 	};
 }
 

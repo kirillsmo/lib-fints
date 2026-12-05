@@ -236,7 +236,19 @@ Things to know before using it:
 - **Synchronize once after upgrading.** A `bankingInformation` saved by an earlier release of this library lacks the bank's Verification of Payee parameters (HIVPPS), and `canTransfer()` stays false without them. `synchronize()` then asks the bank for its whole BPD again, keeping the system ID; persist the updated `bankingInformation` afterwards.
 - **Asynchronous checks are polled for up to 60 seconds.** Some banks deliver the VoP result only after a while; `transfer()` waits as long as the bank says before asking again, and stops the transfer when it would have to wait more than 60 seconds in total: unexecuted if the bank has not yet received the order, otherwise with `outcomeUncertain`, since the bank may still execute it.
 
-The transfer flow has been tested against mocked bank answers only. The behaviour of individual banks it handles comes from the DK specification and from what other FinTS libraries report; reports from real banks are welcome.
+The transfer flow has been tested against mocked bank answers. The answers of one Atruvia bank (a Volksbank) to a single transfer, recorded with a prototype in December 2026, are replayed in the tests; this library itself has not yet sent an order to a bank. As observed there: the payee check result may come only by polling with `HKVPP` alone (never with `HKTAN`), the VoP ID with the first answer only, and a match as code 0025 beside the report; where 0025 and the report disagree, the transfer stops. The behaviour of other banks comes from the DK specification and from what other FinTS libraries report; reports from real banks are welcome.
+
+#### What became of a transfer
+
+`response.answers` holds every code of the transfer's answers so far with the segment it is about (`segId`, and `tanFor` for an `HKTAN`), never the bank's text. `classifyTransferOutcome(response.answers)` reads them strictly:
+
+- `sent`: 0020 to the order itself. Next to the order, `HKVPA` gets a 0020 of its own, which is not the order's (an Atruvia bank refused the order beside it).
+- `refused`: an error to the order before any receipt of it.
+- `unclear`: anything else; check the account before sending the order again.
+
+#### Orders the application builds
+
+`sendTransferOrder(account, { kind: 'HKCCS', painMessage })` sends a pain.001 the application built, through the same steps and responses as `transfer()`. The document goes out unchanged. `readPain001()` reads it first and throws a `SepaValidationError` when it does not hold one payment information block, its counts or sums do not add up, its end-to-end references repeat, its debtor is not the account, or it asks for an execution date other than `1999-01-01` ("as soon as possible"; an Atruvia bank refused the day's own date with 9210).
 
 The pain.001 builder (`buildPain001()`) and the pain.002 parser (`parsePain002()`) are exported for applications that need them on their own.
 
@@ -308,6 +320,7 @@ The following table shows all transactions supported by the FinTSClient interfac
 | **Credit Card Statements** | `getCreditCardStatements(account: AccountRef, from?, to?)`            | Fetches credit card statements for credit card accounts                         | HKKKU, DKKKU               | ✓           | ✓                |
 | **Electronic Statements**  | `getElectronicStatements(account: AccountRef, options?)`              | Fetches the statement document from the electronic mailbox, usually a PDF       | HKEKA                      | ✓           | ✓                |
 | **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer)`             | Sends a SEPA credit transfer, executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKVPP, HKVPA        | ✓           | ✓                |
+| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKVPP, HKVPA | ✓ | ✓ |
 | **TAN Method Selection**   | `selectTanMethod(tanMethodId)`                                       | Selects a TAN method by ID from available methods                               | -                          | ❌          | ❌               |
 | **TAN Media Selection**    | `selectTanMedia(tanMediaName)`                                       | Selects a specific TAN media device by name                                     | -                          | ❌          | ❌               |
 

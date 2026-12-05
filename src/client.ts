@@ -13,6 +13,7 @@ import {
 	CreditTransferInteraction,
 	CreditTransferOrder,
 	type PreparedTransfer,
+	type TransferKind,
 	type TransferResponse,
 	VopAuthorizationInteraction,
 	type VopParameters,
@@ -35,12 +36,18 @@ import {
 } from './interactions/portfolioInteraction.js';
 import { StatementInteractionCAMT } from './interactions/statementInteractionCAMT.js';
 import { StatementInteractionMT940 } from './interactions/statementInteractionMT940.js';
-import { buildPain001, type CreditTransfer, selectPain001Format } from './pain001Builder.js';
+import {
+	buildPain001,
+	type CreditTransfer,
+	listsFormat,
+	SepaValidationError,
+	selectPain001Format,
+} from './pain001Builder.js';
+import { readPain001 } from './pain001Reader.js';
 import { DKKKU } from './segments/DKKKU.js';
 import type { HISPASParameter } from './segments/HISPAS.js';
 import type { HIVPPSParameter } from './segments/HIVPPS.js';
 import { HKCAZ } from './segments/HKCAZ.js';
-import { HKCCS } from './segments/HKCCS.js';
 import { HKEKA } from './segments/HKEKA.js';
 import { HKIDN } from './segments/HKIDN.js';
 import { HKKAZ } from './segments/HKKAZ.js';
@@ -53,6 +60,17 @@ import { HKWPD } from './segments/HKWPD.js';
 import type { TanMethod } from './tanMethod.js';
 
 export interface SynchronizeResponse extends InitResponse {}
+
+/**
+ * A transfer order whose pain.001 the caller built. The document goes to the bank as it is.
+ * @property kind the order: HKCCS
+ * @property painMessage the pain.001 as text: one payment information block, its debtor the
+ * account, executed as soon as possible (ReqdExctnDt 1999-01-01)
+ */
+export type TransferOrderRequest = {
+	kind: TransferKind;
+	painMessage: string;
+};
 
 /** How long the bank may take for a Verification of Payee result, counting the waits between polls */
 const VOP_TIMEOUT_SECONDS = 60;
@@ -74,6 +92,9 @@ type PendingTransfer = {
 	/** Whether a step of the transfer has been sent and its answer is not handled yet */
 	inFlight: boolean;
 };
+
+/** The orders sendTransferOrder() takes */
+const TRANSFER_KINDS: readonly TransferKind[] = ['HKCCS'];
 
 const STEP_IN_FLIGHT =
 	'the transfer is still waiting for the answer to its previous step; wait for that response';
@@ -463,11 +484,7 @@ export class FinTSClient {
 	 * check the account before trying again
 	 */
 	async transfer(account: AccountRef, transfer: CreditTransfer): Promise<TransferResponse> {
-		if (this.currentTransfer) {
-			throw new Error(
-				'a transfer is already in progress; continue it or call cancelTransfer() first',
-			);
-		}
+		this.checkNoTransferInProgress();
 
 		// The payment as it is now: the caller's objects may change during the login
 		const accountRef = typeof account === 'string' ? account : { ...account };
@@ -484,7 +501,41 @@ export class FinTSClient {
 						debtorName: transfer.debtorName,
 					}
 				: transfer;
-		const order = new CreditTransferOrder(() => this.prepareTransfer(accountRef, payment));
+		return this.startTransfer(() => this.prepareTransfer(accountRef, payment));
+	}
+
+	/**
+	 * Sends a transfer order whose pain.001 the caller built. It runs as `transfer()` does, with
+	 * the same responses and the same steps after them: the payee check (`vop`),
+	 * `confirmTransfer()`, `cancelTransfer()`, `transferWithTan()`. Nothing is confirmed
+	 * automatically. `classifyTransferOutcome(response.answers)` says what became of the order.
+	 * @param account the account to transfer from; the document's debtor IBAN must be its IBAN
+	 * @param order the kind and the document
+	 * @throws SepaValidationError when the document cannot be read or does not add up
+	 * @throws Error when a transfer is already in progress, or the bank or account does not
+	 * allow the order
+	 */
+	async sendTransferOrder(
+		account: AccountRef,
+		order: TransferOrderRequest,
+	): Promise<TransferResponse> {
+		this.checkNoTransferInProgress();
+		const accountRef = typeof account === 'string' ? account : { ...account };
+		// Read once: the caller's object may change during the login
+		const request: TransferOrderRequest = { kind: order?.kind, painMessage: order?.painMessage };
+		return this.startTransfer(() => this.prepareOrder(accountRef, request));
+	}
+
+	private checkNoTransferInProgress(): void {
+		if (this.currentTransfer) {
+			throw new Error(
+				'a transfer is already in progress; continue it or call cancelTransfer() first',
+			);
+		}
+	}
+
+	private async startTransfer(build: () => PreparedTransfer): Promise<TransferResponse> {
+		const order = new CreditTransferOrder(build);
 		const dialog = new Dialog(this.config, false);
 		dialog.addCustomerInteraction(new CreditTransferInteraction(order, 'submit'));
 		const pending: PendingTransfer = { order, dialog, inFlight: false };
@@ -663,12 +714,12 @@ export class FinTSClient {
 	 * What canTransfer() checks, from the banking information as it is now
 	 * @throws Error naming what does not allow the transfer
 	 */
-	private checkTransferSupport(account?: AccountRef) {
-		const hkccsVersion = this.config.getMaxSupportedTransactionVersion(HKCCS.Id);
+	private checkTransferSupport(account?: AccountRef, kind: TransferKind = 'HKCCS') {
+		const orderVersion = this.config.getMaxSupportedTransactionVersion(kind);
 
-		if (!hkccsVersion) {
+		if (!orderVersion) {
 			throw new Error(
-				'the bank does not support SEPA credit transfers (HKCCS) in a version this library supports',
+				`the bank does not support SEPA credit transfers (${kind}) in a version this library supports`,
 			);
 		}
 
@@ -676,10 +727,10 @@ export class FinTSClient {
 		if (
 			account &&
 			this.config.bankingInformation.upd?.usage !== UpdUsage.MissingUnknown &&
-			!this.config.isAccountTransactionSupported(account, HKCCS.Id)
+			!this.config.isAccountTransactionSupported(account, kind)
 		) {
 			throw new Error(
-				`account ${describeAccount(account)} does not allow SEPA credit transfers (HKCCS) according to the bank's account information (UPD)`,
+				`account ${describeAccount(account)} does not allow SEPA credit transfers (${kind}) according to the bank's account information (UPD)`,
 			);
 		}
 
@@ -695,9 +746,9 @@ export class FinTSClient {
 			);
 		}
 
-		const vopParameters = this.getVopParameters();
+		const vopParameters = this.getVopParameters(kind);
 		const tanRequired = this.config.bankingInformation.bpd?.allowedTransactions.find(
-			(t) => t.transId === HKCCS.Id,
+			(t) => t.transId === kind,
 		)?.tanRequired;
 
 		// The check and the order go only together with HKTAN (DK VoP specification E.8.1)
@@ -707,7 +758,7 @@ export class FinTSClient {
 			);
 		}
 
-		return { hkccsVersion, descriptor, vopParameters };
+		return { orderVersion, descriptor, vopParameters };
 	}
 
 	/**
@@ -716,7 +767,7 @@ export class FinTSClient {
 	 * initialisation may have brought new parameters
 	 */
 	private prepareTransfer(account: AccountRef, transfer: CreditTransfer): PreparedTransfer {
-		const { hkccsVersion, descriptor, vopParameters } = this.checkTransferSupport(account);
+		const { orderVersion, descriptor, vopParameters } = this.checkTransferSupport(account);
 		const bankAccount = this.config.getBankAccount(account);
 		const pain = buildPain001(
 			{
@@ -729,11 +780,61 @@ export class FinTSClient {
 		);
 
 		return {
+			kind: 'HKCCS',
 			account: internationalAccount(this.config, bankAccount),
 			pain,
-			hkccsVersion,
+			orderVersion,
 			vopParameters,
 		};
+	}
+
+	/**
+	 * Prepares an order whose pain.001 the caller built, as prepareTransfer() does: once when
+	 * it is created and again right before it is first sent
+	 */
+	private prepareOrder(account: AccountRef, request: TransferOrderRequest): PreparedTransfer {
+		const { kind } = request;
+
+		if (!TRANSFER_KINDS.includes(kind)) {
+			throw new Error(`${kind} is not a transfer order this library sends`);
+		}
+
+		const { orderVersion, vopParameters } = this.checkTransferSupport(account, kind);
+		const bankAccount = this.config.getBankAccount(account);
+		const pain = readPain001(request.painMessage);
+
+		if (pain.debtorIban !== bankAccount.iban?.replace(/\s+/g, '').toUpperCase()) {
+			throw new SepaValidationError('DbtrAcct', "the debtor IBAN is not the account's IBAN");
+		}
+
+		const listed = this.listedFormats(kind).filter((format) => !!format);
+
+		if (listed.length && !listed.some((format) => listsFormat(format, pain.descriptor))) {
+			throw new Error(`the bank does not list the pain.001 format of the document for ${kind}`);
+		}
+
+		if (pain.instant) {
+			throw new SepaValidationError('LclInstrm', `an instant payment cannot go as ${kind}`);
+		}
+
+		if (pain.transactions.length !== 1) {
+			throw new Error(`${kind} carries one transfer`);
+		}
+
+		return {
+			kind,
+			account: internationalAccount(this.config, bankAccount),
+			pain,
+			orderVersion,
+			vopParameters,
+		};
+	}
+
+	/** The pain.001 formats the bank lists for the order: HISPAS's */
+	private listedFormats(_kind: TransferKind): string[] {
+		return (
+			this.config.getTransactionParameters<HISPASParameter>(HKSPA.Id)?.supportedSepaFormats ?? []
+		);
 	}
 
 	private selectTransferFormat(): string | undefined {
@@ -744,10 +845,10 @@ export class FinTSClient {
 
 	/**
 	 * What the bank's parameters say about Verification of Payee for transfers
-	 * @returns undefined when the bank does not require it for HKCCS
+	 * @returns undefined when the bank does not require it for the order
 	 * @throws Error when the bank announces it but its parameters cannot be used
 	 */
-	private getVopParameters(): VopParameters | undefined {
+	private getVopParameters(kind: TransferKind = 'HKCCS'): VopParameters | undefined {
 		if (!this.config.isTransactionSupported(HKVPP.Id)) {
 			return undefined;
 		}
@@ -761,7 +862,7 @@ export class FinTSClient {
 			);
 		}
 
-		if (!params.vopRequiredTransactions.includes(HKCCS.Id)) {
+		if (!params.vopRequiredTransactions.includes(kind)) {
 			return undefined;
 		}
 

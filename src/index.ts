@@ -16,6 +16,7 @@ export * from './httpClient.js';
 export type { AccountBalanceResponse } from './interactions/balanceInteraction.js';
 export type { CreditCardStatementResponse } from './interactions/creditcardStatementInteraction.js';
 export type {
+	TransferKind,
 	TransferResponse,
 	VopResult,
 	VopResultCode,
@@ -41,8 +42,10 @@ export {
 	PAIN_001_001_09,
 	type Pain001Debtor,
 	type Pain001Message,
+	type Pain001Transaction,
 	SepaValidationError,
 } from './pain001Builder.js';
+export { readPain001 } from './pain001Reader.js';
 export {
 	type OriginalPaymentInfo,
 	Pain002ParsingError,

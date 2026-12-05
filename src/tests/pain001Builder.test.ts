@@ -481,6 +481,7 @@ describe('package root', () => {
 			'parsePain002',
 			'Pain002ParsingError',
 			'classifyTransferOutcome',
+			'readPain001',
 		]) {
 			expect(root).toHaveProperty(name);
 		}

@@ -480,7 +480,6 @@ describe('package root', () => {
 			'PAIN_001_001_03',
 			'parsePain002',
 			'Pain002ParsingError',
-			'classifyTransferOutcome',
 			'readPain001',
 			'buildCollectivePain001',
 		]) {

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
-import { classifyTransferOutcome } from '../interactions/transferOutcome.js';
 import { SepaValidationError } from '../pain001Builder.js';
 import type { HKCCSSegment } from '../segments/HKCCS.js';
 import {
@@ -74,10 +73,6 @@ describe('a transfer order the caller built (HKCCS)', () => {
 
 		expect(sentOrders()[2]).toEqual(['HKVPA', 'HKTAN']);
 		expect(done).toMatchObject({ success: true, requiresTan: false });
-		expect(classifyTransferOutcome(done.answers)).toBe('sent');
-		expect(classifyTransferOutcome(done.answers.filter((a) => a.segId !== 'HKTAN'))).toBe(
-			'unclear',
-		);
 	});
 
 	it('refuses before anything is sent what the document or the account does not allow', async () => {

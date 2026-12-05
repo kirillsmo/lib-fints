@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
-import { classifyTransferOutcome } from '../interactions/transferOutcome.js';
 import type { HKCCSSegment } from '../segments/HKCCS.js';
 import type { HKVPASegment } from '../segments/HKVPA.js';
 import type { HKVPPSegment } from '../segments/HKVPP.js';
@@ -9,6 +8,7 @@ import {
 	ACCOUNT,
 	answer,
 	bank,
+	confirmed,
 	createBankingInformation,
 	endOk,
 	hirms,
@@ -64,15 +64,6 @@ const polled = (status = 'RCVC') => {
 		`HIVPP:5:1:3+@6@VOPID1+++${REPORT_FORMAT}+@${report.length}@${report}'`,
 	);
 };
-
-/** The confirmation's answer: HKVPA's own 0020, the order's code, 3076 to HKTAN */
-const confirmed = (orderCode?: string) =>
-	answer(
-		`HIRMG:2:2+${orderCode?.startsWith('9') ? '9050::Die Nachricht enthaelt Fehler.' : '0010::Nachricht entgegengenommen.'}'`,
-		"HIRMS:3:2:3+0020::Ausfuehrungsbestaetigung nach Namensabgleich erhalten.'",
-		...(orderCode ? [`HIRMS:4:2:4+${orderCode}'`] : []),
-		"HIRMS:5:2:5+3076::Starke Kundenauthentifizierung nicht notwendig.'",
-	);
 
 describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 	let config: FinTSConfig;
@@ -174,7 +165,6 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 			{ code: 9210, segId: 'HKCCS', aboutOrder: true, messageNumber: 4 },
 			{ code: 3076, segId: 'HKTAN', tanFor: 'HKCCS', aboutOrder: false, messageNumber: 4 },
 		]);
-		expect(classifyTransferOutcome(done.answers)).toBe('refused');
 	});
 
 	it('reports the transfer executed on 0020 to the order', async () => {
@@ -185,7 +175,6 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 		const done = await client.confirmTransfer(response.transferId);
 
 		expect(done).toMatchObject({ success: true, requiresTan: false, outcomeUncertain: false });
-		expect(classifyTransferOutcome(done.answers)).toBe('sent');
 	});
 
 	it('leaves the outcome open where only HKVPA got its 0020', async () => {
@@ -196,7 +185,6 @@ describe('a transfer as an Atruvia bank answered it (2026-12-03)', () => {
 		const done = await client.confirmTransfer(response.transferId);
 
 		expect(done).toMatchObject({ success: false, outcomeUncertain: true });
-		expect(classifyTransferOutcome(done.answers)).toBe('unclear');
 	});
 
 	it('takes 0025 for a match where the poll’s HIVPP has no result, with the VoP ID of the first answer', async () => {

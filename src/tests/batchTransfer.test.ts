@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
-import { classifyTransferOutcome } from '../interactions/transferOutcome.js';
 import { type CreditTransfer, SepaValidationError } from '../pain001Builder.js';
 import type { HIVPPSParameter } from '../segments/HIVPPS.js';
 import type { HKCCMSegment } from '../segments/HKCCM.js';
@@ -10,12 +9,15 @@ import {
 	ACCOUNT,
 	answer,
 	bank,
+	confirmed,
 	createBankingInformation,
 	endOk,
 	hirms,
 	initOk,
+	OK,
 	ORDER_MESSAGE_ID,
 	PAYMENT_INFO_ID,
+	checkPending as pending,
 	sentOrders,
 	WARNINGS,
 } from './creditTransferBank.js';
@@ -35,17 +37,6 @@ const TRANSFERS: CreditTransfer[] = PAYEES.slice(0, 2).map((payee) => ({
 	purpose: 'Honorar November',
 	endToEndId: payee.endToEndId,
 }));
-
-const OK_MESSAGE = "HIRMG:2:2+0010::Nachricht entgegengenommen.'";
-
-/** The first answer: no result yet, a touchdown point, the approval held (3945) */
-const pending = () =>
-	answer(
-		WARNINGS,
-		hirms(3, '3040::Es liegen weitere Informationen vor.:TP-1'),
-		"HIRMS:4:2:5+3905::Es wurde keine Challenge erzeugt.+3945::Freigabe ohne VOP-Bestaetigung nicht moeglich.'",
-		"HIVPP:5:1:3+'",
-	);
 
 type Entry = [endToEndId: string, status: string];
 
@@ -80,7 +71,7 @@ function report(entries: Entry[], group: string, tally?: Record<string, number>)
 }
 
 const polled = (hivpp: string, ...codes: string[]) =>
-	answer(OK_MESSAGE, ...(codes.length ? [hirms(3, ...codes)] : []), hivpp);
+	answer(OK, ...(codes.length ? [hirms(3, ...codes)] : []), hivpp);
 
 const ALL_MATCH = report(
 	[
@@ -89,15 +80,6 @@ const ALL_MATCH = report(
 	],
 	'RCVC',
 );
-
-/** The confirmation's answer: HKVPA's own 0020, the order's code, 3076 to HKTAN */
-const confirmed = (orderCode: string) =>
-	answer(
-		OK_MESSAGE,
-		"HIRMS:3:2:3+0020::Ausfuehrungsbestaetigung nach Namensabgleich erhalten.'",
-		`HIRMS:4:2:4+${orderCode}'`,
-		"HIRMS:5:2:5+3076::Starke Kundenauthentifizierung nicht notwendig.'",
-	);
 
 describe('collective transfers (HKCCM)', () => {
 	let config: FinTSConfig;
@@ -143,18 +125,18 @@ describe('collective transfers (HKCCM)', () => {
 		config.bankingInformation.bpd?.allowedTransactions.find((t) => t.transId === 'HKVPP')
 			?.params as HIVPPSParameter;
 
-	describe('canBatchTransfer', () => {
+	describe('canTransfer', () => {
 		it('is true for a bank and an account that offer HKCCM', () => {
-			expect(client.canBatchTransfer()).toBe(true);
-			expect(client.canBatchTransfer(ACCOUNT)).toBe(true);
+			expect(client.canTransfer(undefined, 'HKCCM')).toBe(true);
+			expect(client.canTransfer(ACCOUNT, 'HKCCM')).toBe(true);
 		});
 
 		it('is false for an account the UPD does not allow it from, or a bank without HKCCM', () => {
-			expect(client.canBatchTransfer('9876543210')).toBe(false);
+			expect(client.canTransfer('9876543210', 'HKCCM')).toBe(false);
 			const bpd = config.bankingInformation.bpd;
 			if (bpd)
 				bpd.allowedTransactions = bpd.allowedTransactions.filter((t) => t.transId !== 'HKCCM');
-			expect(client.canBatchTransfer()).toBe(false);
+			expect(client.canTransfer(undefined, 'HKCCM')).toBe(false);
 			expect(client.canTransfer(ACCOUNT)).toBe(true);
 		});
 	});
@@ -176,7 +158,7 @@ describe('collective transfers (HKCCM)', () => {
 	it('checks every payee, goes on in the same dialog only on confirmTransfer(), and is sent on 0020 to HKCCM', async () => {
 		bank.responses.push(initOk(), pending(), polled(ALL_MATCH, '0025::Keine Namensabweichung.'));
 
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 
 		expect(sentOrders()).toEqual([
 			['HKIDN', 'HKVVB', 'HKTAN'],
@@ -216,18 +198,16 @@ describe('collective transfers (HKCCM)', () => {
 				expect.objectContaining({ code: 3076, segId: 'HKTAN', tanFor: 'HKCCM' }),
 			]),
 		);
-		expect(classifyTransferOutcome(done.answers)).toBe('sent');
 	});
 
 	it('takes HKVPA’s own 0020 beside a refused HKCCM for no execution', async () => {
 		bank.responses.push(initOk(), pending(), polled(ALL_MATCH));
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 		bank.responses.push(confirmed('9210::Auftrag abgelehnt.'), endOk());
 
 		const done = await client.confirmTransfer(response.transferId);
 
 		expect(done).toMatchObject({ success: false });
-		expect(classifyTransferOutcome(done.answers)).toBe('refused');
 	});
 
 	it('names the transfer that deviates, with the bank’s name for it, and ends without HKVPA on cancelTransfer()', async () => {
@@ -246,7 +226,7 @@ describe('collective transfers (HKCCM)', () => {
 			),
 		);
 
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 
 		expect(response).toMatchObject({
 			requiresVopConfirmation: true,
@@ -263,7 +243,6 @@ describe('collective transfers (HKCCM)', () => {
 		await client.cancelTransfer(response.transferId);
 
 		expect(sentOrders().slice(3)).toEqual([['HKEND']]);
-		expect(classifyTransferOutcome(response.answers)).toBe('unclear');
 	});
 
 	it.each([
@@ -320,7 +299,7 @@ describe('collective transfers (HKCCM)', () => {
 	])('stops at a report that %s, without sending anything more', async (_, hivpp, codes, reason) => {
 		bank.responses.push(initOk(), pending(), polled(hivpp, ...codes), endOk());
 
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 
 		expect(response).toMatchObject({
 			success: false,
@@ -333,7 +312,7 @@ describe('collective transfers (HKCCM)', () => {
 
 	it('throws when the confirmation’s answer is lost before any receipt, and sends the order no more', async () => {
 		bank.responses.push(initOk(), pending(), polled(ALL_MATCH));
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 		bank.responses.push(new Error('connection reset'), endOk());
 
 		// Nothing the bank said allows an execution yet: the error itself says the outcome is unknown
@@ -356,10 +335,9 @@ describe('collective transfers (HKCCM)', () => {
 			endOk(),
 		);
 
-		const response = await client.batchTransfer(ACCOUNT, TRANSFERS);
+		const response = await client.transfer(ACCOUNT, TRANSFERS);
 
 		expect(response).toMatchObject({ success: false, outcomeUncertain: true });
-		expect(classifyTransferOutcome(response.answers)).toBe('unclear');
 		expect(sentOrders().filter((segments) => segments.includes('HKCCM'))).toHaveLength(1);
 	});
 
@@ -370,19 +348,19 @@ describe('collective transfers (HKCCM)', () => {
 			{ ...TRANSFERS[0], endToEndId: 'E2E-4' },
 		];
 
-		await expect(client.batchTransfer(ACCOUNT, three)).rejects.toThrow(/at most 3 transfers/);
+		await expect(client.transfer(ACCOUNT, three)).rejects.toThrow(/at most 3 transfers/);
+		await expect(client.transfer(ACCOUNT, TRANSFERS, { singleBookings: true })).rejects.toThrow(
+			/single bookings/,
+		);
 		await expect(
-			client.batchTransfer(ACCOUNT, TRANSFERS, { singleBookings: true }),
-		).rejects.toThrow(/single bookings/);
-		await expect(
-			client.batchTransfer(ACCOUNT, [TRANSFERS[0], { ...TRANSFERS[1], endToEndId: 'E2E-1' }]),
+			client.transfer(ACCOUNT, [TRANSFERS[0], { ...TRANSFERS[1], endToEndId: 'E2E-1' }]),
 		).rejects.toThrow(SepaValidationError);
-		await expect(client.batchTransfer(ACCOUNT, [TRANSFERS[0]])).rejects.toThrow(/send it as HKCCS/);
-		await expect(client.batchTransfer('9876543210', TRANSFERS)).rejects.toThrow(
+		await expect(client.transfer(ACCOUNT, [TRANSFERS[0]])).rejects.toThrow(/send it as HKCCS/);
+		await expect(client.transfer('9876543210', TRANSFERS)).rejects.toThrow(
 			/does not allow SEPA credit transfers \(HKCCM\)/,
 		);
 		vopParams().maxOptInTransactions = 1;
-		await expect(client.batchTransfer(ACCOUNT, TRANSFERS)).rejects.toThrow(
+		await expect(client.transfer(ACCOUNT, TRANSFERS)).rejects.toThrow(
 			/checks the payees of at most 1/,
 		);
 		expect(bank.sent).toEqual([]);
@@ -392,7 +370,7 @@ describe('collective transfers (HKCCM)', () => {
 		(hkccm()?.params as { singleBookingAllowed: boolean }).singleBookingAllowed = true;
 		bank.responses.push(initOk(), pending(), polled(ALL_MATCH));
 
-		await client.batchTransfer(ACCOUNT, TRANSFERS, { singleBookings: true });
+		await client.transfer(ACCOUNT, TRANSFERS, { singleBookings: true });
 
 		const segment = bank.sent[1].findSegment<HKCCMSegment>('HKCCM');
 		expect(segment?.singleBookings).toBe(true);

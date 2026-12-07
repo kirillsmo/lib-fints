@@ -52,6 +52,7 @@ import {
 import { readPain001 } from './pain001Reader.js';
 import { DKKKU } from './segments/DKKKU.js';
 import type { HICCMSParameter } from './segments/HICCMS.js';
+import type { HIIPMSParameter } from './segments/HIIPMS.js';
 import type { HIIPSSParameter } from './segments/HIIPSS.js';
 import type { HIIPZSParameter } from './segments/HIIPZS.js';
 import type { HISPASParameter } from './segments/HISPAS.js';
@@ -102,8 +103,8 @@ export type BatchTransferOptions = {
 /**
  * What the bank's parameters say about a transfer order, for a preview to check an order
  * against before it is sent
- * @property maxTransfers HKCCM: the most transfers one order may carry (HICCMS)
- * @property sumRequired HKCCM: whether the order must carry the control sum
+ * @property maxTransfers HKCCM, HKIPM: the most transfers one order may carry (HICCMS, HIIPMS)
+ * @property sumRequired HKCCM, HKIPM: whether the order must carry the control sum
  * @property singleBookingAllowed HKCCM: whether single bookings may be asked for
  * @property maxCheckedTransfers the most transfers of a collective order the payee check
  * covers (HIVPPS); larger orders are refused
@@ -111,7 +112,6 @@ export type BatchTransferOptions = {
  * @property conversionAllowed HKIPZ: whether the bank lets the customer allow a conversion
  * into a standard transfer; this library never allows it
  * @property statusQuery HKIPZ: whether the bank answers status requests (HKIPS)
- * @property rawParameters HKIPM: the bank's parameters (HIIPMS) as it sends them, unread
  */
 export type TransferParameters = {
 	kind: TransferKind;
@@ -125,7 +125,6 @@ export type TransferParameters = {
 	formats?: string[];
 	conversionAllowed?: boolean;
 	statusQuery?: boolean;
-	rawParameters?: string[];
 };
 
 /** How long the bank may take for a Verification of Payee result, counting the waits between polls */
@@ -669,8 +668,8 @@ export class FinTSClient {
 	}
 
 	/**
-	 * Starts a collective SEPA Instant Payment (HKIPM), as `batchTransfer()` does. The bank's
-	 * limits for it (HIIPMS) are not read, and single bookings are not offered. An order the bank
+	 * Starts a collective SEPA Instant Payment (HKIPM), as `batchTransfer()` does. Single
+	 * bookings are not offered: HKIPM v1 has no field for them. An order the bank
 	 * accepts without a final status (3045) ends with `outcomeUncertain`: this library asks for
 	 * the status of single instant payments only. 3270 ends it as `instantTransfer()` describes.
 	 */
@@ -746,10 +745,13 @@ export class FinTSClient {
 		}
 
 		if (kind === 'HKIPM') {
-			const params = transaction.params as unknown;
+			const params = transaction.params as HIIPMSParameter | undefined;
 			return {
 				...base,
-				rawParameters: Array.isArray(params) ? params.map(String) : undefined,
+				maxTransfers: params?.maxTransfers || undefined,
+				sumRequired: params?.sumRequired,
+				// HKIPM v1 has no field to ask for single bookings (unconfirmed, see HKIPM)
+				singleBookingAllowed: false,
 				maxCheckedTransfers: vopRequired ? vop?.maxOptInTransactions || undefined : undefined,
 			};
 		}

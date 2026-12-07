@@ -3,6 +3,7 @@ import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
 import { classifyTransferOutcome } from '../interactions/transferOutcome.js';
 import { SepaValidationError } from '../pain001Builder.js';
+import { encode } from '../segment.js';
 import type { HIVPPSParameter } from '../segments/HIVPPS.js';
 import type { HKIPSSegment } from '../segments/HKIPS.js';
 import type { HKIPZSegment } from '../segments/HKIPZ.js';
@@ -101,11 +102,13 @@ describe('instant payments (HKIPZ, HKIPM)', () => {
 				transId: 'HKIPM',
 				versions: [1],
 				tanRequired: false,
-				params: ['500', 'J', 'N'],
+				params: { maxTransfers: 500, sumRequired: true },
 			} as never);
 			expect(client.canInstantBatchTransfer()).toBe(true);
 			expect(client.getTransferParameters('HKIPM')).toMatchObject({
-				rawParameters: ['500', 'J', 'N'],
+				maxTransfers: 500,
+				sumRequired: true,
+				singleBookingAllowed: false,
 			});
 		});
 
@@ -261,6 +264,11 @@ describe('instant payments (HKIPZ, HKIPM)', () => {
 		const response = await client.instantBatchTransfer(ACCOUNT, transfers);
 
 		expect(sentOrders()[1]).toEqual(['HKIPM']);
+		// Sent with 4 fields, the sum but no single booking field (unconfirmed layout, see HKIPM)
+		const hkipm = bank.sent[1].segments.find((segment) => segment.header.segId === 'HKIPM');
+		expect(encode(hkipm as never)).toMatch(
+			/^HKIPM:\d+:1\+[^+]+\+0,02:EUR\+urn\?:iso[^+]+\+@\d+@<\?xml[^']*<\/Document>'$/,
+		);
 		expect(sentOrders().flat()).not.toContain('HKIPS');
 		expect(response).toMatchObject({ success: false, outcomeUncertain: true });
 	});

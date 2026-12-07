@@ -276,7 +276,7 @@ export class CreditTransferOrder {
 		return {
 			header: { segId: kind, segNr: 0, version: orderVersion },
 			account: this.account,
-			...(isCollective(kind) ? { sum, singleBookings } : {}),
+			...(kind === 'HKCCM' ? { sum, singleBookings } : kind === 'HKIPM' ? { sum } : {}),
 			sepaDescriptor: this.pain.descriptor,
 			sepaPainMessage: this.pain.bytes,
 			// HKIPZ v2: never let the bank turn it into a standard transfer

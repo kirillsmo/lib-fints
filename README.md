@@ -271,9 +271,9 @@ Collective orders have not been sent to a bank with this library yet.
 
 - **No silent fallback.** `HKIPZ` always says that the bank may not turn it into a standard transfer. Where the bank cannot execute it instantly (3270), the transfer ends with `success: false`; the 3270 is in `bankAnswers` and `answers`, and nothing else is sent.
 - **Final status.** Where the bank accepts the payment without a final status (3045, or 0010 "in Ausführung" with a reference in `HIIPZ` and no 0020, as an Atruvia bank answered), the call asks for it (`HKIPS`, under the reference of `HIIPZ`), waiting what `HIIPSS` asks before each request (at most 120 s), at most 10 times. Status 7 is `success`. A rejecting status (2, 6, 8, 9) is `success: false`. No final status by then is `success: false` with `outcomeUncertain`. An `HKIPM` accepted with 3045 ends with `outcomeUncertain`; its status is not asked for.
-- `getTransferParameters('HKIPZ')` returns the formats the bank lists (`HIIPZS`, else `HISPAS`) and whether it answers status requests; `getTransferParameters('HKIPM')` returns `HIIPMS` as the bank sends it, unread.
+- `getTransferParameters('HKIPZ')` returns the formats the bank lists (`HIIPZS`, else `HISPAS`) and whether it answers status requests; `getTransferParameters('HKIPM')` returns the most transfers and whether the sum is required (`HIIPMS`); single bookings are not offered.
 
-The layouts of `HKIPZ` v2, `HIIPZ`, `HKIPS`, `HIIPS`, `HIIPSS` follow phpFinTS; `HKIPM` is assumed to be laid out as `HKCCM`. None of them has been sent to a bank with this library yet.
+The layouts of `HKIPZ` v2, `HIIPZ`, `HKIPS`, `HIIPS`, `HIIPSS` follow phpFinTS; `HKIPM` v1 and `HIIPMS` v1 are unconfirmed: `HKIPM` is `HKCCM` without „Einzelbuchung gewünscht“, after an Atruvia bank refused `HKCCM`'s layout (9160), and `HIIPMS` is read as real banks send it. `HKIPZ` v1, `HIIPZ` and `HKIPS` have been sent to that bank.
 
 #### What became of a transfer
 

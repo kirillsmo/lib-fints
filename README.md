@@ -204,9 +204,11 @@ Each call returns a `TransferResponse`:
 | ------------------------------------------ | ----------------------------------------------------------------------- | --------------------------------------- |
 | `success` and `requiresVopConfirmation`    | The bank has checked the payee and waits for a decision; see `vop`      | `confirmTransfer(transferId)` or `cancelTransfer(transferId)` |
 | `success` and `requiresTan`                | The bank asks for the TAN                                               | `transferWithTan()` or `cancelTransfer(transferId)` |
-| `success`, neither flag                    | The bank reports the transfer as executed (0020, or 3091 with 3076)    | -                                       |
+| `success`, neither flag                    | The bank reports the transfer as executed (0020, 3091 with 3076, or status 7 to `HKIPS`) | -                     |
 | `success: false`                           | The transfer stopped; `failureReason` and `bankAnswers` say why         | -                                       |
-| `success: false` and `outcomeUncertain`    | The bank may have executed the transfer without confirming it: it received the order (0010, 0030, 3070), holds it for an approval or waived the checks (3091 with 3076), and a later step failed, got no answer or timed out; or it answered 9000, reported a duplicate (9390) or an authorisation of an order that may have been executed already (9210); or it reported an execution its other answers contradict | Check the account before sending it again |
+| `success: false` and `outcomeUncertain`    | The bank may have executed the transfer without confirming it: it received the order (0010, 0030, 3070), holds it for an approval or waived the checks (3091 with 3076), and a later step failed, got no answer or timed out; or it answered 9000 or an authorisation of an order that may have been executed already (9210); or it reported an execution its other answers contradict; or it reports the order as already submitted (9390), so an identical one may have been executed | Check the account before sending it again |
+
+`instantStatus` (`'executed' | 'rejected' | 'open'`) is there exactly when the transfer asked the bank for the final status of an instant payment (`HKIPS`, see [Instant payments](#instant-payments)): `open` when the bank reported none.
 
 The transfer is done only when `success` is true and neither `requiresTan` nor `requiresVopConfirmation` is.
 
@@ -269,10 +271,10 @@ Collective orders have not been sent to a bank with this library yet.
 `transfer(account, transfer, { instant: true })` sends a SEPA Instant Payment (`HKIPZ`) behind `canTransfer(account, 'HKIPZ')`, with the same steps and responses, the payee check included. The document is marked `LclInstrm` `INST`.
 
 - **No silent fallback.** `HKIPZ` always says that the bank may not turn it into a standard transfer. Where the bank cannot execute it instantly (3270), the transfer ends with `success: false` and nothing else is sent.
-- **Final status.** Where the bank accepts the payment without a final status (3045), the transfer ends with `outcomeUncertain`: the status request (`HKIPS`) is not supported yet.
-- Collective instant payments (`HKIPM`) are not supported yet.
+- **Final status.** Where the bank accepts the payment without a final status (3045, or 0010 "in Ausführung" with the reference of `HIIPZ`, to `HKIPZ` or to the `HKTAN` for it), the transfer asks for it with `HKIPS` alone, under that reference, waiting the bank's minimum (`HIIPSS`, 35 s at an Atruvia bank; 2 s when it names none, at most 120 s) before each request, at most 10 times. Status 7 ends it with `success`; 2, 6, 8 or 9 with `success: false`, not executed; any other status, or none after 10 requests, with `outcomeUncertain`. `response.instantStatus` says which (`executed`, `rejected`, `open`). Without `HKIPS` in the bank's parameters or without the reference the transfer ends with `outcomeUncertain`.
+- **Collective instant payments.** `transfer(account, transfers, { instant: true })` with an array, or `sendTransferOrder()` with `kind: 'HKIPM'` and an `INST` document, sends `HKIPM` behind `canTransfer(account, 'HKIPM')`, as a collective order is sent, without single bookings. `getTransferParameters('HKIPM')` gives the bank's limits (`HIIPMS`: most transfers, whether the sum is required, formats; `HIVPPS`: most transfers checked). The bank gives `HKIPM` no reference, so no status is asked for: a receipt (0010) ends it with `outcomeUncertain`.
 
-The layout of `HKIPZ` v2 follows phpFinTS. Instant payments have not been sent to a bank with this library yet.
+Observed at an Atruvia bank (2026-12-07): `HKIPZ` v1 and `HKIPM` v1 (account, sum, descriptor, document) with the payee check, a decoupled approval ending in 0010 to `HKTAN` process S, and `HKIPS` v1 without a TAN answering status 7. The layout of `HKIPZ` v2 follows phpFinTS.
 
 #### The bank's answers by segment
 
@@ -384,8 +386,8 @@ The following table shows all transactions supported by the FinTSClient interfac
 | **Portfolio**              | `getPortfolio(account: AccountRef, currency?, priceQuality?, maxEntries?)` | Fetches securities portfolio information for depot accounts                  | HKWPD                      | ✓           | ✓                |
 | **Credit Card Statements** | `getCreditCardStatements(account: AccountRef, from?, to?)`            | Fetches credit card statements for credit card accounts                         | HKKKU, DKKKU               | ✓           | ✓                |
 | **Electronic Statements**  | `getElectronicStatements(account: AccountRef, options?)`              | Fetches the statement document from the electronic mailbox, usually a PDF       | HKEKA                      | ✓           | ✓                |
-| **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer \| CreditTransfer[], options?: TransferOptions)` | Sends a SEPA credit transfer, single, [collective](#collective-transfers) or [instant](#instant-payments), executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKCCM, HKIPZ, HKVPP, HKVPA | ✓ | ✓ |
-| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKIPZ, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Credit Transfer**   | `transfer(account: AccountRef, transfer: CreditTransfer \| CreditTransfer[], options?: TransferOptions)` | Sends a SEPA credit transfer, single, [collective](#collective-transfers) or [instant](#instant-payments), executed as soon as possible, with Verification of Payee where the bank requires it (see [SEPA credit transfers](#sepa-credit-transfers)) | HKCCS, HKCCM, HKIPZ, HKIPM, HKIPS, HKVPP, HKVPA | ✓ | ✓ |
+| **SEPA Transfer Order**    | `sendTransferOrder(account: AccountRef, order: TransferOrderRequest)` | Sends a pain.001 the application built, with Verification of Payee where the bank requires it | HKCCS, HKCCM, HKIPZ, HKIPM, HKIPS, HKVPP, HKVPA | ✓ | ✓ |
 | **TAN Method Selection**   | `selectTanMethod(tanMethodId)`                                       | Selects a TAN method by ID from available methods                               | -                          | ❌          | ❌               |
 | **TAN Media Selection**    | `selectTanMedia(tanMediaName)`                                       | Selects a specific TAN media device by name                                     | -                          | ❌          | ❌               |
 
@@ -400,7 +402,7 @@ For each account-specific transaction, the client provides corresponding `can*` 
 | `canGetPortfolio(account?: AccountRef)`            | Checks if portfolio information fetching is supported           |
 | `canGetCreditCardStatements(account?: AccountRef)` | Checks if credit card statements fetching is supported          |
 | `canGetElectronicStatements(account?: AccountRef)` | Checks if electronic account statements fetching is supported   |
-| `canTransfer(account?: AccountRef, kind?: TransferKind)` | Checks if SEPA credit transfers (HKCCS, or the kind given: HKCCM, HKIPZ) are supported |
+| `canTransfer(account?: AccountRef, kind?: TransferKind)` | Checks if SEPA credit transfers (HKCCS, or the kind given: HKCCM, HKIPZ, HKIPM) are supported |
 
 ### Transaction Parameters
 
@@ -462,7 +464,7 @@ A transfer can also stop for the user's decision on the Verification of Payee re
 
 - Only FinTS 3.0 is supported (older versions may not work)
 - Only PIN/TAN security is supported (including decoupled TAN methods)
-- Payments are SEPA credit transfers executed as soon as possible, single (HKCCS), collective (HKCCM) or instant (HKIPZ); collective instant payments (HKIPM), the status request for instant payments (HKIPS), scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
+- Payments are SEPA credit transfers executed as soon as possible, single (HKCCS), collective (HKCCM), instant (HKIPZ, with its status request HKIPS) or collective instant (HKIPM); scheduled transfers (HKCSE), standing orders and direct debits are not supported yet
 
 Implementing further transactions should be straight forward and contributions are highly appreciated
 

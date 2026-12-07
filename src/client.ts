@@ -550,8 +550,10 @@ export class FinTSClient {
 	 * With `instant`, a single transfer goes as a SEPA Instant Payment (HKIPZ), several as a
 	 * collective instant payment (HKIPM, without single bookings). The bank is never
 	 * allowed to turn it into a standard transfer: where it cannot execute it instantly (3270),
-	 * the transfer ends with `success: false` and nothing executed. Where the bank accepts it
-	 * without a final status (3045), it ends with `outcomeUncertain`.
+	 * the transfer ends with `success: false` and nothing executed. Where the bank accepts an
+	 * HKIPZ without a final status (3045, or 0010 with HIIPZ's reference), the call asks for it
+	 * (HKIPS) after the bank's minimum wait, at most 10 times, and `instantStatus` says what it
+	 * found; without one, or for HKIPM, it ends with `outcomeUncertain`.
 	 *
 	 * @param account - the account to transfer from, must be an account available in the config.bankingInformation.upd.bankAccounts with an IBAN
 	 * @param transfer - the payee, amount and purpose; an array for a collective order

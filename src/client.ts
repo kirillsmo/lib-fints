@@ -553,7 +553,8 @@ export class FinTSClient {
 	 * responses and steps after them, the payee check included. The bank is never allowed to
 	 * turn it into a standard transfer.
 	 *
-	 * Where the bank accepts it without a final status (3045), the call asks for the status
+	 * Where the bank accepts it without a final status (3045, or 0010 with HIIPZ's reference
+	 * and no 0020), the call asks for the status
 	 * (HKIPS) until the bank reports one, at most 10 times: status 7 is `success`; a rejection
 	 * is `success: false`; no final status is `success: false` with `outcomeUncertain`. Where the
 	 * bank cannot execute it instantly (3270), it ends with `success: false`, nothing executed and

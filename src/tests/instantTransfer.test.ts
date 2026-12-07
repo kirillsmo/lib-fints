@@ -17,6 +17,7 @@ import {
 	hivppSingle,
 	initOk,
 	OK,
+	ORDER_MESSAGE_ID,
 	sentOrders,
 	TRANSFER,
 	WARNINGS,
@@ -262,6 +263,108 @@ describe('instant payments (HKIPZ, HKIPM)', () => {
 		expect(sentOrders()[1]).toEqual(['HKIPM']);
 		expect(sentOrders().flat()).not.toContain('HKIPS');
 		expect(response).toMatchObject({ success: false, outcomeUncertain: true });
+	});
+
+	describe('as an Atruvia bank answered it (2026-12-07): 0010 with a reference, neither 0020 nor 3045', () => {
+		// Codes and layout as received; texts, IDs and accounts replaced. In the first message
+		// HKVPP is segment 3, HKIPZ 4 and HKTAN 5; in the confirmation HKVPA 3, HKIPZ 4, HKTAN 5.
+		const REPORT_FORMAT = 'sepade.pain.002.001.10.xsd';
+		const open = () =>
+			answer(
+				"HIRMG:2:2+3060::Bitte beachten Sie die Hinweise.'",
+				hirms(3, '3040::Es liegen weitere Informationen vor.:staticscrollref'),
+				"HIRMS:4:2:5+3905::Es wurde keine Challenge erzeugt.+3945::Freigabe ohne VOP-Bestaetigung nicht moeglich.'",
+				"HIVPP:5:1:3+'",
+			);
+		const report =
+			`<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.002.001.10"><CstmrPmtStsRpt>` +
+			`<GrpHdr><MsgId>REPORT-1</MsgId><CreDtTm>2026-12-07T12:00:00</CreDtTm></GrpHdr>` +
+			`<OrgnlGrpInfAndSts><OrgnlMsgId>${ORDER_MESSAGE_ID}</OrgnlMsgId><OrgnlMsgNmId>pain.001.001.09</OrgnlMsgNmId><GrpSts>RCVC</GrpSts></OrgnlGrpInfAndSts>` +
+			`<OrgnlPmtInfAndSts><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts>` +
+			`</CstmrPmtStsRpt></Document>`;
+		const polled = () =>
+			answer(
+				"HIRMG:2:2+0010::Nachricht entgegengenommen.'",
+				hirms(3, '0020::Auftrag ausgefuehrt.', '0025::Keine Namensabweichung.'),
+				`HIVPP:5:1:3+@6@VOPID1+++${REPORT_FORMAT}+@${report.length}@${report}'`,
+			);
+		/** HKVPA's own 0020, 0010 to HKIPZ with HIIPZ's reference alone, 3076 to HKTAN */
+		const inExecution = (hiipz = "HIIPZ:6:1:4+IP-ORDER-7'") =>
+			answer(
+				"HIRMG:2:2+0010::Nachricht entgegengenommen.'",
+				"HIRMS:3:2:3+0020::Ausfuehrungsbestaetigung nach Namensabgleich erhalten.'",
+				"HIRMS:4:2:4+0010::Auftrag in Ausfuehrung - bitte Umsaetze pruefen.'",
+				"HIRMS:5:2:5+3076::Starke Kundenauthentifizierung nicht notwendig.'",
+				...(hiipz ? [hiipz] : []),
+			);
+
+		const confirm = async () => {
+			requireVop('HKCCS', 'HKIPZ');
+			const hkvpp = transaction('HKVPP');
+			if (hkvpp) {
+				hkvpp.tanRequired = true;
+				hkvpp.params = {
+					...(hkvpp.params as HIVPPSParameter),
+					supportedReportFormats: REPORT_FORMAT,
+				};
+			}
+			bank.responses.push(initOk(), open(), polled());
+			const response = await client.instantTransfer(ACCOUNT, TRANSFER);
+			expect(response).toMatchObject({ requiresVopConfirmation: true, vop: { result: 'match' } });
+			return response.transferId;
+		};
+
+		it('asks HKIPS with the reference and is sent on status 7', async () => {
+			const transferId = await confirm();
+			bank.responses.push(inExecution(), status(3, 'IP-ORDER-7'), status(7, 'IP-ORDER-7'), endOk());
+
+			const done = await client.confirmTransfer(transferId);
+
+			expect(sentOrders().slice(3)).toEqual([
+				['HKVPA', 'HKIPZ', 'HKTAN'],
+				['HKIPS'],
+				['HKIPS'],
+				['HKEND'],
+			]);
+			expect(bank.sent[4].findSegment<HKIPSSegment>('HKIPS')?.orderId).toBe('IP-ORDER-7');
+			expect(sleep).toHaveBeenCalledWith(3000);
+			expect(done).toMatchObject({ success: true, outcomeUncertain: false });
+			expect(done.answers).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ code: 10, segId: 'HKIPZ', aboutOrder: true }),
+					expect.objectContaining({ code: 0, paymentStatus: 7, aboutOrder: true }),
+				]),
+			);
+			expect(classifyTransferOutcome(done.answers)).toBe('sent');
+		});
+
+		it('ends refused on a rejecting status, and unclear with none in 10 requests', async () => {
+			let transferId = await confirm();
+			bank.responses.push(inExecution(), status(6, 'IP-ORDER-7'), endOk());
+			const rejected = await client.confirmTransfer(transferId);
+			expect(rejected).toMatchObject({ success: false, outcomeUncertain: false });
+			expect(classifyTransferOutcome(rejected.answers)).toBe('refused');
+
+			bank.sent = [];
+			transferId = await confirm();
+			bank.responses.push(
+				inExecution(),
+				...Array.from({ length: 10 }, () => status(3, 'IP-ORDER-7')),
+				endOk(),
+			);
+			const open10 = await client.confirmTransfer(transferId);
+			expect(sentOrders().filter((ids) => ids[0] === 'HKIPS')).toHaveLength(10);
+			expect(open10).toMatchObject({ success: false, outcomeUncertain: true });
+			expect(classifyTransferOutcome(open10.answers)).toBe('unclear');
+		});
+
+		it('asks nothing after 0010 without a reference: unclear, as before', async () => {
+			const transferId = await confirm();
+			bank.responses.push(inExecution(''), endOk());
+			const done = await client.confirmTransfer(transferId);
+			expect(sentOrders().flat()).not.toContain('HKIPS');
+			expect(classifyTransferOutcome(done.answers)).toBe('unclear');
+		});
 	});
 
 	describe('sendTransferOrder', () => {

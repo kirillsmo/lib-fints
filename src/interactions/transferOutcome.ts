@@ -2,6 +2,7 @@ import { TanProcess } from '../codes.js';
 import type { CustomerMessage, Message } from '../message.js';
 import type { Segment } from '../segment.js';
 import { HIIPS, type HIIPSSegment } from '../segments/HIIPS.js';
+import { HIIPZ, type HIIPZSegment } from '../segments/HIIPZ.js';
 import { type Answer, HIRMG, type HIRMGSegment } from '../segments/HIRMG.js';
 import { HIRMS, type HIRMSSegment } from '../segments/HIRMS.js';
 import { HKCCM } from '../segments/HKCCM.js';
@@ -80,7 +81,8 @@ export type TransferOutcome = 'sent' | 'refused' | 'unclear';
  * to the order and no error to it after; refused with an error to the order and no 0010 to
  * it before; unclear otherwise, an approval not given in time, a lost answer, 3091 with
  * 3076, and a 0020 to HKVPA alone included. An instant payment the bank accepted without a
- * final status (3045) is sent only with status 7 and refused with a rejecting status; 3270
+ * final status (3045, or 0010 with its reference) is sent only with status 7 and refused with
+ * a rejecting status; 3270
  * (no instant payment possible) counts as an error.
  * @param answers every answer of the transfer, as `TransferResponse.answers` has them
  */
@@ -417,8 +419,21 @@ export class TransferEvidence {
 		const errorTo = (role: AnswerRole) =>
 			answers.filter((answer) => answer.role === role && answer.code >= STATUS_INDIFFERENT);
 
-		// 3045 to the order: accepted, not executed, whatever else the answer says
-		const statusPending = paymentHas(ACCEPTED_STATUS_PENDING);
+		// 3045 to the order: accepted, not executed, whatever else the answer says. So is an
+		// instant payment answered 0010 with the bank's reference (HIIPZ) and neither 0020 nor an
+		// error: "in Ausführung", its final status to be asked for (an Atruvia bank, 2026-12-07)
+		const instantOrder = [...(sent?.segments.values() ?? [])].some(
+			(segment) => segment.segId === HKIPZ.Id || segment.tanFor === HKIPZ.Id,
+		);
+		const inExecution =
+			instantOrder &&
+			paymentHas(RECEIVED) &&
+			!paymentHas(EXECUTED) &&
+			!payment.some(
+				(answer) => answer.code >= STATUS_INDIFFERENT || answer.code === INSTANT_IMPOSSIBLE,
+			) &&
+			!!message.findSegment<HIIPZSegment>(HIIPZ.Id)?.orderId;
+		const statusPending = paymentHas(ACCEPTED_STATUS_PENDING) || inExecution;
 
 		if (
 			!statusPending &&
@@ -536,7 +551,7 @@ export class TransferEvidence {
 		return this.current?.touchdownPoint;
 	}
 
-	/** Whether the latest answer accepted the instant payment without its final status (3045) */
+	/** Whether the latest answer accepted the instant payment without its final status (3045, or 0010 with HIIPZ's reference) */
 	get statusPending(): boolean {
 		return !!this.current?.statusPending;
 	}

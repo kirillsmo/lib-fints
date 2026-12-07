@@ -371,4 +371,53 @@ describe('instant payments as an Atruvia bank answered them (2026-12-07)', () =>
 			expect(sent.at(-1)).toEqual(['HKEND']);
 		});
 	});
+
+	describe('the bank’s duplicate check (9390)', () => {
+		const DUPLICATE = '9390::Auftrag bereits eingereicht.';
+		const ERROR = "HIRMG:2:2+9050::Die Nachricht enthaelt Fehler.'";
+		const expectDuplicate = (response: { failureReason?: string; outcomeUncertain: boolean }) => {
+			expect(response).toMatchObject({ success: false, outcomeUncertain: true });
+			expect(response.failureReason).toMatch(/already submitted \(9390\)/);
+			expect(response.failureReason).toMatch(/identical order may have been executed/);
+			expect(response.failureReason).toMatch(/Check the account before sending/);
+			expect(response.failureReason).not.toMatch(/was not executed/);
+		};
+
+		it('to the first submission', async () => {
+			bank.responses.push(initOk(), answer(ERROR, hirms(4, DUPLICATE)), endOk());
+
+			const response = await client.transfer(ACCOUNT, TRANSFER, { instant: true });
+
+			expectDuplicate(response);
+			expect(sentOrders().slice(1)).toEqual([['HKVPP', 'HKIPZ', 'HKTAN'], ['HKEND']]);
+		});
+
+		it('to the continuation after a confirmed mismatch (measured)', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, '3090::Bitte pruefen.'), hivppSingle('RVNM')),
+			);
+			const response = await client.transfer(ACCOUNT, TRANSFER, { instant: true });
+			expect(response).toMatchObject({ requiresVopConfirmation: true, vop: { result: 'noMatch' } });
+			bank.responses.push(
+				answer(ERROR, hirms(3, '0020::Auftrag ausgefuehrt.'), hirms(4, DUPLICATE)),
+				endOk(),
+			);
+
+			const done = await client.confirmTransfer(response.transferId);
+
+			expectDuplicate(done);
+			expect(sentOrders().slice(2)).toEqual([['HKVPA', 'HKIPZ', 'HKTAN'], ['HKEND']]);
+		});
+
+		it('to the HKTAN for the order in a status query', async () => {
+			await confirmInstant(pushed());
+			bank.responses.push(answer(ERROR, hirms(3, DUPLICATE)), endOk());
+
+			const done = await client.transferWithTan('TAN-REF-1');
+
+			expectDuplicate(done);
+			expect(sentOrders().slice(-2)).toEqual([['HKTAN'], ['HKEND']]);
+		});
+	});
 });

@@ -170,12 +170,14 @@ const ROLES: Record<string, AnswerRole> = {
  * 1. Execution of the payment (0020 to it, 3091 with 3076 in the answer to the order, or
  *    status 7 to HKIPS) means executed; if the same answer contradicts it, uncertain. A
  *    rejecting status to HKIPS (2, 6, 8, 9) means not executed.
- * 2. An error ends the transfer: uncertain while anything allows that the bank executes
+ * 2. A duplicate (9390 about the order, in any message) means uncertain: an identical order
+ *    may have been executed.
+ * 3. An error ends the transfer: uncertain while anything allows that the bank executes
  *    the payment (a receipt, 3070, a hold, an open approval, an authorisation sent, the
  *    waiver pair, a duplicate, an HKVPA rejection that admits execution) or with 9000,
  *    otherwise not executed. Only a rejection of the payment itself undoes a receipt.
- * 3. A receipt alone is not an execution: without a continuation, uncertain.
- * 4. A confirmation that would send the payment again while the bank may still execute
+ * 4. A receipt alone is not an execution: without a continuation, uncertain.
+ * 5. A confirmation that would send the payment again while the bank may still execute
  *    the one it has means uncertain.
  *
  * The guard: the payment (HKCCS) goes out once, and again only as the DK continuation
@@ -406,7 +408,17 @@ export class TransferEvidence {
 			this.waived ||= !this.executed && this.waivers.size === 2;
 		}
 
-		if (paymentHas(DUPLICATE) && (kind === 'continuation' || this.received !== undefined)) {
+		// 9390 about the order in any message, to the order, to HKVPA or to the HKTAN for it: the
+		// bank's duplicate check found an identical order, which may have been executed
+		if (
+			answers.some(
+				(answer) =>
+					answer.code === DUPLICATE &&
+					(answer.role === 'payment' ||
+						answer.role === 'authorization' ||
+						(answer.role === 'tan' && isOrder(answer.tanFor))),
+			)
+		) {
 			this.duplicate = true;
 		}
 
@@ -419,7 +431,7 @@ export class TransferEvidence {
 		const processing = payment.find((answer) => answer.code === PROCESSING);
 		const rejected = carriesPayment && payment.some(isError);
 
-		if (rejected && !receipt && !processing && !paymentHas(DUPLICATE)) {
+		if (rejected && !receipt && !processing && !this.duplicate) {
 			// The bank refused the order it was sent: nothing of it can execute
 			this.received = undefined;
 			this.processing = undefined;
@@ -573,6 +585,13 @@ export class TransferEvidence {
 			return failed(
 				`The bank reports the instant payment as rejected (status ${this.rejectedStatus}). ${NOT_EXECUTED}`,
 				false,
+			);
+		}
+
+		if (this.duplicate) {
+			return failed(
+				`The bank reports the transfer as already submitted (9390): an identical order may have been executed. ${CHECK_ACCOUNT}`,
+				true,
 			);
 		}
 

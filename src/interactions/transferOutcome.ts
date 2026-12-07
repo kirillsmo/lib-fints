@@ -445,6 +445,22 @@ export class TransferEvidence {
 			this.approvalOpen = true;
 		}
 
+		// The final answer to the HKTAN for the order, a receipt or an execution without a
+		// further TAN asked for: the approval has been given (the authorisation stays)
+		if (
+			(kind === 'statusQuery' || kind === 'approval') &&
+			!tanRequested &&
+			!APPROVAL_PENDING.some((code) => codes.includes(code)) &&
+			answers.some(
+				(answer) =>
+					answer.role === 'tan' &&
+					isOrder(answer.tanFor) &&
+					(answer.code === RECEIVED || answer.code === EXECUTED),
+			)
+		) {
+			this.approvalOpen = false;
+		}
+
 		// A failed status query says nothing about the approval; a refused TAN closes it
 		if (
 			codes.includes(APPROVAL_VOIDED) ||
@@ -653,12 +669,13 @@ export class TransferEvidence {
 			],
 			[this.approvalOpen, 'waits for an approval of the transfer that may still be given'],
 			[this.waived, 'waived the payee check and the strong authentication (3091, 3076)'],
-			[sentAuthorization && this.authorized, 'was sent the authorisation of the transfer'],
-			[!exceptHeld && this.held, 'holds the transfer for its authorisation'],
+			// A receipt says more than an authorisation sent
 			[
 				!exceptHeld && this.received !== undefined,
 				`received the transfer (${String(this.received).padStart(4, '0')})`,
 			],
+			[sentAuthorization && this.authorized, 'was sent the authorisation of the transfer'],
+			[!exceptHeld && this.held, 'holds the transfer for its authorisation'],
 		];
 		return reasons.find(([applies]) => applies)?.[1];
 	}

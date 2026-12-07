@@ -13,10 +13,12 @@ import {
 	createBankingInformation,
 	endOk,
 	hirms,
+	hitan,
 	hivppSingle,
 	initOk,
 	OK,
 	sentOrders,
+	TAN_REQUIRED,
 	TRANSFER,
 	WARNINGS,
 } from './creditTransferBank.js';
@@ -307,5 +309,21 @@ describe('collective instant payments (HKIPM)', () => {
 		expect(sentOrders()).toEqual([['HKIDN', 'HKVVB', 'HKTAN'], ['HKIPM'], ['HKEND']]);
 		expect(response).toMatchObject({ success: false, outcomeUncertain: true });
 		expect(response.failureReason).toMatch(/received the transfer \(0010\)/);
+	});
+
+	it('names the receipt (0010) of a TAN answer for HKIPM, not the authorisation sent', async () => {
+		const hkipm = bpd()?.allowedTransactions.find((t) => t.transId === 'HKIPM');
+		if (hkipm) hkipm.tanRequired = true;
+		client.selectTanMethod(912);
+		bank.responses.push(initOk(), answer(OK, hirms(4, TAN_REQUIRED), hitan()));
+		const response = await client.transfer(ACCOUNT, TRANSFERS, { instant: true });
+		expect(response).toMatchObject({ success: true, requiresTan: true });
+		bank.responses.push(answer(OK, hirms(3, '0010::Auftrag in Ausfuehrung.')), endOk());
+
+		const done = await client.transferWithTan('TAN-REF-1', '123456');
+
+		expect(sentOrders().slice(1)).toEqual([['HKIPM', 'HKTAN'], ['HKTAN'], ['HKEND']]);
+		expect(done).toMatchObject({ success: false, outcomeUncertain: true });
+		expect(done.failureReason).toMatch(/received the transfer \(0010\)/);
 	});
 });

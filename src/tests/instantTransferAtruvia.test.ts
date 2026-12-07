@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
+import type { CreditTransfer } from '../pain001Builder.js';
 import type { HIVPPSParameter } from '../segments/HIVPPS.js';
+import type { HKIPMSegment } from '../segments/HKIPM.js';
 import type { HKIPSSegment } from '../segments/HKIPS.js';
 import type { HKTANSegment } from '../segments/HKTAN.js';
 import {
@@ -15,10 +17,13 @@ import {
 	hivppSingle,
 	initOk,
 	OK,
+	ORDER_MESSAGE_ID,
+	PAYMENT_INFO_ID,
 	sentOrders,
 	TRANSFER,
 	WARNINGS,
 } from './creditTransferBank.js';
+import { PAYEES } from './painOrders.js';
 
 vi.mock('../httpClient.js', async () => ({
 	HttpClient: (await import('./creditTransferBank.js')).MockHttpClient,
@@ -45,6 +50,30 @@ const statusAnswer = (status?: number) =>
 /** The push, to the confirmation: HKVPA's own 0020, 3955 to HKTAN and the challenge */
 const pushed = () => answer(OK, hirms(3, '0020::Auftrag ausgefuehrt.'), hirms(5, PUSH), hitan());
 const stillPending = () => answer(WARNINGS, hirms(3, STILL_PENDING), hitan('TAN-REF-1', 'S'));
+
+const TRANSFERS: CreditTransfer[] = PAYEES.slice(0, 2).map((payee) => ({
+	name: payee.name,
+	iban: payee.iban,
+	amount: 0.01,
+	purpose: 'Honorar November',
+	endToEndId: payee.endToEndId,
+}));
+
+/** The bank's report for the collective order: every transfer matches */
+function allMatch(): string {
+	const xml =
+		'<?xml version="1.0" encoding="UTF-8"?>' +
+		'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.002.001.10"><CstmrPmtStsRpt>' +
+		'<GrpHdr><MsgId>REPORT-1</MsgId><CreDtTm>2026-12-07T10:00:01</CreDtTm></GrpHdr>' +
+		`<OrgnlGrpInfAndSts><OrgnlMsgId>${ORDER_MESSAGE_ID}</OrgnlMsgId><OrgnlMsgNmId>pain.001.001.09</OrgnlMsgNmId><GrpSts>RCVC</GrpSts></OrgnlGrpInfAndSts>` +
+		`<OrgnlPmtInfAndSts><OrgnlPmtInfId>${PAYMENT_INFO_ID}</OrgnlPmtInfId>` +
+		TRANSFERS.map(
+			(transfer) =>
+				`<TxInfAndSts><OrgnlEndToEndId>${transfer.endToEndId}</OrgnlEndToEndId><TxSts>RCVC</TxSts></TxInfAndSts>`,
+		).join('') +
+		'</OrgnlPmtInfAndSts></CstmrPmtStsRpt></Document>';
+	return `HIVPP:5:1:3+@6@VOP-01+++urn?:iso?:std?:iso?:20022?:tech?:xsd?:pain.002.001.10+@${xml.length}@${xml}'`;
+}
 
 describe('instant payments as an Atruvia bank answered them (2026-12-07)', () => {
 	let config: FinTSConfig;
@@ -286,6 +315,60 @@ describe('instant payments as an Atruvia bank answered them (2026-12-07)', () =>
 			expect(done).toMatchObject({ success: false, outcomeUncertain: true });
 			expect(done).not.toHaveProperty('instantStatus');
 			expect(done.failureReason).toMatch(/without its final status \(0010\)/);
+		});
+	});
+
+	describe('HKIPM', () => {
+		it('VoP, HKVPA, push, 3956 × 6, 0010 to HKTAN(S, HKIPM): uncertain for the receipt, not an approval', async () => {
+			bank.responses.push(initOk(), answer(OK, hirms(3, MATCH), allMatch()));
+			const response = await client.transfer(ACCOUNT, TRANSFERS, { instant: true });
+			expect(response).toMatchObject({
+				requiresVopConfirmation: true,
+				vop: { result: 'match' },
+			});
+			const order = bank.sent[1].findSegment<HKIPMSegment>('HKIPM');
+			expect(order?.sum).toEqual({ value: 0.02, currency: 'EUR' });
+			expect(order?.sepaPainMessage).toContain('<LclInstrm><Cd>INST</Cd></LclInstrm>');
+			expect(order).not.toHaveProperty('singleBookings');
+
+			bank.responses.push(pushed());
+			const pending = await client.confirmTransfer(response.transferId);
+			expect(pending).toMatchObject({ success: true, requiresTan: true });
+
+			for (let poll = 0; poll < 6; poll++) {
+				bank.responses.push(stillPending());
+				expect(await client.transferWithTan('TAN-REF-1')).toMatchObject({ requiresTan: true });
+			}
+
+			bank.responses.push(answer(OK, hirms(3, IN_EXECUTION)), endOk());
+			const done = await client.transferWithTan('TAN-REF-1');
+
+			expect(bank.sent.at(-2)?.findSegment<HKTANSegment>('HKTAN')).toMatchObject({
+				tanProcess: 'S',
+				segId: 'HKIPM',
+			});
+			expect(done).toMatchObject({
+				success: false,
+				requiresTan: false,
+				outcomeUncertain: true,
+			});
+			expect(done).not.toHaveProperty('instantStatus');
+			expect(done.failureReason).toMatch(/received the transfer \(0010\)/);
+			expect(done.failureReason).not.toMatch(/approval/);
+			expect(done.answers.at(-1)).toMatchObject({
+				code: 10,
+				segId: 'HKTAN',
+				tanFor: 'HKIPM',
+				aboutOrder: true,
+			});
+			const sent = sentOrders();
+			expect(sent.flat()).not.toContain('HKIPS');
+			// The submission and the DK continuation, nothing more
+			expect(sent.filter((segments) => segments.includes('HKIPM'))).toEqual([
+				['HKVPP', 'HKIPM', 'HKTAN'],
+				['HKVPA', 'HKIPM', 'HKTAN'],
+			]);
+			expect(sent.at(-1)).toEqual(['HKEND']);
 		});
 	});
 });

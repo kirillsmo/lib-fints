@@ -136,9 +136,12 @@ const VOP_DEFAULT_WAIT_SECONDS = 2;
 const VOP_DEFAULT_REPORT_FORMAT = 'urn:iso:std:iso:20022:tech:xsd:pain.002.001.10';
 /** Status requests for an instant payment before its outcome counts as unclear */
 const INSTANT_MAX_STATUS_QUERIES = 10;
-/** The wait before a status request when HIIPSS names none, and the most this library waits */
+/**
+ * The wait before a status request when HIIPSS names none, and the most this library waits:
+ * above the bank's minimum, which is 35 s at an Atruvia bank (2026-12-07); earlier it knows nothing
+ */
 const INSTANT_DEFAULT_WAIT_SECONDS = 2;
-const INSTANT_MAX_WAIT_SECONDS = 30;
+const INSTANT_MAX_WAIT_SECONDS = 120;
 
 type PendingTransfer = {
 	order: CreditTransferOrder;

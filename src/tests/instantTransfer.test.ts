@@ -338,6 +338,18 @@ describe('instant payments (HKIPZ, HKIPM)', () => {
 			expect(classifyTransferOutcome(done.answers)).toBe('sent');
 		});
 
+		it('waits the minimum HIIPSS names before each HKIPS, 35 s at this bank', async () => {
+			const hkips = transaction('HKIPS');
+			if (hkips) hkips.params = { minWaitSeconds: 35, supportedSepaFormats: [] };
+			const transferId = await confirm();
+			bank.responses.push(inExecution(), status(7, 'IP-ORDER-7'), endOk());
+
+			await client.confirmTransfer(transferId);
+
+			expect(sleep).toHaveBeenCalledWith(35000);
+			expect(sleep.mock.calls.every(([ms]) => ms !== 30000)).toBe(true);
+		});
+
 		it('ends refused on a rejecting status, and unclear with none in 10 requests', async () => {
 			let transferId = await confirm();
 			bank.responses.push(inExecution(), status(6, 'IP-ORDER-7'), endOk());

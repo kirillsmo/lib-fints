@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { decode, encode } from '../segment.js';
+import type { HIIPZSegment } from '../segments/HIIPZ.js';
 import type { HIIPZSSegment } from '../segments/HIIPZS.js';
 import { HKIPZ, type HKIPZSegment } from '../segments/HKIPZ.js';
 import { registerSegments } from '../segments/registry.js';
@@ -33,6 +34,17 @@ describe('HKIPZ', () => {
 		const decoded = decode(text) as HKIPZSegment;
 
 		expect(decoded.conversionAllowed).toBe(false);
+		expect(encode(decoded)).toBe(text);
+	});
+});
+
+describe('HIIPZ', () => {
+	it('reads the order ID and the status', () => {
+		const text = "HIIPZ:5:2:4+ORDER-1++3'";
+		const decoded = decode(text) as HIIPZSegment;
+
+		expect(decoded).toMatchObject({ orderId: 'ORDER-1', status: 3 });
+		expect(decoded.cCode).toBeUndefined();
 		expect(encode(decoded)).toBe(text);
 	});
 });

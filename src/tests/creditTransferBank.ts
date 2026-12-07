@@ -24,7 +24,7 @@ export const bank = {
 	paymentInfoId: '',
 };
 /** The transfer orders: the message reference of the latest one sent is kept */
-const ORDER_IDS = ['HKCCS', 'HKCCM', 'HKIPZ'];
+const ORDER_IDS = ['HKCCS', 'HKCCM', 'HKIPZ', 'HKIPM'];
 export const ORDER_MESSAGE_ID = 'ORDER-MESSAGE-ID-OF-THE-TRANSFER';
 /** The payment information ID in a pain.002 of the tests, for that of the latest pain.001 */
 export const PAYMENT_INFO_ID = 'PMT-1';

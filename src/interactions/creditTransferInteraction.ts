@@ -5,15 +5,21 @@ import type { Money } from '../dataGroups/Money.js';
 import type { CustomerMessage, Message } from '../message.js';
 import type { Pain001Message } from '../pain001Builder.js';
 import type { Segment } from '../segment.js';
+import { HIIPS } from '../segments/HIIPS.js';
+import { HIIPZ, type HIIPZSegment } from '../segments/HIIPZ.js';
 import { HIVPP, type HIVPPSegment } from '../segments/HIVPP.js';
 import type { HKCCMSegment } from '../segments/HKCCM.js';
 import type { HKCCSSegment } from '../segments/HKCCS.js';
+import type { HKIPMSegment } from '../segments/HKIPM.js';
+import { HKIPS, type HKIPSSegment } from '../segments/HKIPS.js';
 import type { HKIPZSegment } from '../segments/HKIPZ.js';
 import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
 import { HKVPP, type HKVPPSegment } from '../segments/HKVPP.js';
 import { HNHBK, type HNHBKSegment } from '../segments/HNHBK.js';
 import { type ClientResponse, CustomerOrderInteraction } from './customerInteraction.js';
 import {
+	INSTANT_STATUS_OPEN,
+	type InstantStatus,
 	type Outcome,
 	type Proposal,
 	type TransferAnswer,
@@ -22,7 +28,7 @@ import {
 } from './transferOutcome.js';
 import { VopCheck, type VopResult } from './vopCheck.js';
 
-export { TRANSFER_KINDS, type TransferKind } from './transferOutcome.js';
+export { type InstantStatus, TRANSFER_KINDS, type TransferKind } from './transferOutcome.js';
 export {
 	extractVopResult,
 	type VopResult,
@@ -50,6 +56,9 @@ export {
  * account before sending it again.
  * @property answers every code of the bank's answers to this transfer so far, each with the
  * segment it is about, in turn
+ * @property instantStatus HKIPZ: what the status requests (HKIPS) for an instant payment the
+ * bank accepted without a final status reported: `executed` (status 7), `rejected` (2, 6, 8,
+ * 9) or `open` (asked, no final status). Present exactly when at least one was sent.
  */
 export interface TransferResponse extends ClientResponse {
 	requiresVopConfirmation: boolean;
@@ -59,17 +68,27 @@ export interface TransferResponse extends ClientResponse {
 	failureReason?: string;
 	outcomeUncertain: boolean;
 	answers: TransferAnswer[];
+	instantStatus?: InstantStatus;
 }
 
 /** Whether an order carries several transfers, approved once */
 export function isCollective(kind: TransferKind): boolean {
-	return kind === 'HKCCM';
+	return kind === 'HKCCM' || kind === 'HKIPM';
 }
 
 /** Whether an order is a SEPA Instant Payment */
 export function isInstant(kind: TransferKind): boolean {
-	return kind === 'HKIPZ';
+	return kind === 'HKIPZ' || kind === 'HKIPM';
 }
+
+/** How to ask for the final status of an instant payment the bank accepted without one */
+export type InstantStatusQuery = {
+	hkipsVersion: number;
+	/** The status report formats to name, as HIIPSS lists them */
+	reportFormats: string[];
+	/** The seconds to wait before each request */
+	waitSeconds: number;
+};
 
 /**
  * What the bank's parameters say about Verification of Payee for the order
@@ -91,11 +110,13 @@ export type PreparedTransfer = {
 	account: InternationalAccount;
 	pain: Pain001Message;
 	orderVersion: number;
-	/** Collective orders: the control sum, and whether each transfer is booked on its own */
+	/** Collective orders: the control sum, and (HKCCM) whether each transfer is booked on its own */
 	sum?: Money;
 	singleBookings?: boolean;
 	/** Absent when the bank does not require Verification of Payee for the order */
 	vopParameters?: VopParameters;
+	/** HKIPZ: absent when the bank offers no status request (HKIPS) */
+	statusQuery?: InstantStatusQuery;
 };
 
 export type TransferStatus =
@@ -103,6 +124,8 @@ export type TransferStatus =
 	| 'polling'
 	| 'awaitingConfirmation'
 	| 'awaitingTan'
+	/** An instant payment the bank accepted without a final status: HKIPS asks for it */
+	| 'awaitingStatus'
 	| 'accepted'
 	| 'failed';
 
@@ -141,6 +164,8 @@ export class CreditTransferOrder {
 	lastResponse?: TransferResponse;
 	/** The current Verification of Payee check: its result, VoP ID, notice and codes */
 	check = new VopCheck();
+	/** The bank's reference of an instant payment (HIIPZ), for its status request */
+	instantOrderId?: string;
 	private prepared: PreparedTransfer;
 	/**
 	 * The material fields of the result the caller was handed to decide on, kept here
@@ -170,6 +195,10 @@ export class CreditTransferOrder {
 
 	get vopParameters(): VopParameters | undefined {
 		return this.prepared.vopParameters;
+	}
+
+	get statusQuery(): InstantStatusQuery | undefined {
+		return this.prepared.statusQuery;
 	}
 
 	get vopId(): string | undefined {
@@ -245,16 +274,31 @@ export class CreditTransferOrder {
 	}
 
 	/** The order segment, the same in every message that carries it */
-	createOrderSegment(): HKCCSSegment | HKCCMSegment | HKIPZSegment {
+	createOrderSegment(): HKCCSSegment | HKCCMSegment | HKIPZSegment | HKIPMSegment {
 		const { kind, orderVersion, sum, singleBookings } = this.prepared;
 		return {
 			header: { segId: kind, segNr: 0, version: orderVersion },
 			account: this.account,
-			...(isCollective(kind) ? { sum, singleBookings } : {}),
+			// HKIPM v1 has no single booking field
+			...(isCollective(kind) ? { sum, ...(kind === 'HKCCM' ? { singleBookings } : {}) } : {}),
 			sepaDescriptor: this.pain.descriptor,
 			sepaPainMessage: this.pain.bytes,
 			// HKIPZ v2: never let the bank turn it into a standard transfer
 			...(kind === 'HKIPZ' ? { conversionAllowed: false } : {}),
+		};
+	}
+
+	/** HKIPS for the final status of the instant payment under the reference HIIPZ gave */
+	createHkips(): HKIPSSegment {
+		if (!this.statusQuery || this.instantOrderId === undefined) {
+			throw new Error('cannot ask for the status of an instant payment without its reference');
+		}
+
+		return {
+			header: { segId: HKIPS.Id, segNr: 0, version: this.statusQuery.hkipsVersion },
+			account: this.account,
+			supportedPainMessages: this.statusQuery.reportFormats,
+			orderId: this.instantOrderId,
 		};
 	}
 
@@ -345,8 +389,9 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 	constructor(
 		segId: string,
 		public order: CreditTransferOrder,
+		responseSegId: string = HIVPP.Id,
 	) {
-		super(segId, HIVPP.Id);
+		super(segId, responseSegId);
 	}
 
 	override beforeSend(message: CustomerMessage): void {
@@ -388,12 +433,9 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 				? 'none'
 				: this.evaluate(message, base);
 
-		// 3045 to the order: accepted, its final status still open, whatever the check says
+		// Accepted without a final status, whatever the check says: asked for with HKIPS
 		if (this.order.evidence.statusPending && typeof proposal !== 'object') {
-			proposal = {
-				stop: 'The bank accepted the instant payment without its final status (3045).',
-				uncertain: true,
-			};
+			proposal = this.awaitStatus(message, base);
 		}
 
 		const response = this.conclude(base, this.order.evidence.decide(proposal));
@@ -402,7 +444,38 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 	}
 
 	override awaitsCaller(): boolean {
-		return this.order.status === 'polling' || this.order.status === 'awaitingConfirmation';
+		return (
+			this.order.status === 'polling' ||
+			this.order.status === 'awaitingConfirmation' ||
+			this.order.status === 'awaitingStatus'
+		);
+	}
+
+	/**
+	 * An instant payment the bank accepted without its final status (3045, or 0010 with
+	 * HIIPZ's reference): asked for with HKIPS under that reference. Without either the
+	 * outcome stays open. HKIPM gives no reference and gets no status request.
+	 */
+	private awaitStatus(message: Message, base: ClientResponse): Proposal {
+		const order = this.order;
+		const code = order.evidence.statusPending === 10 ? '0010' : '3045';
+		const without = `The bank accepted the instant payment without its final status (${code})`;
+		order.instantOrderId =
+			message.findSegment<HIIPZSegment>(HIIPZ.Id)?.orderId || order.instantOrderId;
+
+		if (base.requiresTan) {
+			return { stop: `${without} and asked for a TAN.` };
+		}
+
+		if (order.kind !== 'HKIPZ' || !order.statusQuery) {
+			return { stop: `${without}; its status cannot be asked for (HKIPS).`, uncertain: true };
+		}
+
+		if (!order.instantOrderId) {
+			return { stop: `${without} and without the reference to ask for it.`, uncertain: true };
+		}
+
+		return 'status';
 	}
 
 	protected handleResponse(): void {
@@ -524,7 +597,9 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 				? 'awaitingConfirmation'
 				: outcome.status === 'poll'
 					? 'polling'
-					: 'accepted';
+					: outcome.status === 'status'
+						? 'awaitingStatus'
+						: 'accepted';
 		return this.respond(withoutTan(base), outcome.status === 'confirmation');
 	}
 
@@ -538,12 +613,19 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 			endToEndId: this.order.pain.endToEndId,
 			outcomeUncertain: false,
 			answers: [...this.order.evidence.answers],
+			...instantStatusOf(this.order),
 		};
 	}
 }
 
+/** `TransferResponse.instantStatus`, present exactly when a status request has been sent */
+export function instantStatusOf(order: CreditTransferOrder): { instantStatus?: InstantStatus } {
+	const instantStatus = order.evidence.instantStatus;
+	return instantStatus ? { instantStatus } : {};
+}
+
 /**
- * Submits a SEPA credit transfer order (HKCCS, HKCCM or HKIPZ), with the Verification of Payee check
+ * Submits a SEPA credit transfer order (HKCCS, HKCCM, HKIPZ or HKIPM), with the Verification of Payee check
  * request (HKVPP) in front of it when the bank requires one, or, as the confirm step,
  * sends the identical order again together with the authorisation (HKVPA) after the
  * caller has accepted the VoP result.
@@ -726,5 +808,46 @@ export class VopPollInteraction extends TransferOrderInteraction {
 		// No challenge was issued yet, so even a match goes back to the caller: the
 		// confirm step may execute the order straight away where no TAN is needed
 		return this.offerConfirmation(false);
+	}
+}
+
+/**
+ * Asks for the final status of an instant payment the bank accepted without one: HKIPS
+ * alone, without HKTAN, under the reference HIIPZ gave (FinTS 3.0 C.10.2.9.2). Read-only:
+ * no answer to it counts for the payment but the status in HIIPS.
+ */
+export class InstantStatusInteraction extends TransferOrderInteraction {
+	constructor(order: CreditTransferOrder) {
+		super(HKIPS.Id, order, HIIPS.Id);
+	}
+
+	protected createSegments(_config: FinTSConfig): Segment[] {
+		return [this.order.createHkips()];
+	}
+
+	override needsTanSegment(_tanRequired: boolean): boolean {
+		return false;
+	}
+
+	protected evaluate(_message: Message, base: ClientResponse): Proposal {
+		const status = this.order.evidence.paymentStatus;
+
+		if (base.requiresTan) {
+			return { stop: 'The bank asked for a TAN for the status of the instant payment.' };
+		}
+
+		// 7 executed and 2, 6, 8, 9 rejected: the evidence decides
+		if (status === 7 || [2, 6, 8, 9].includes(status ?? -1)) {
+			return 'none';
+		}
+
+		if (status === undefined || INSTANT_STATUS_OPEN.includes(status)) {
+			return 'status';
+		}
+
+		return {
+			stop: `The bank reports status ${status} for the instant payment, which is no final status.`,
+			uncertain: true,
+		};
 	}
 }

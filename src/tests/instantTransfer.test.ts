@@ -3,6 +3,7 @@ import { FinTSClient } from '../client.js';
 import { FinTSConfig } from '../config.js';
 import { SepaValidationError } from '../pain001Builder.js';
 import type { HIVPPSParameter } from '../segments/HIVPPS.js';
+import type { HKIPMSegment } from '../segments/HKIPM.js';
 import type { HKIPZSegment } from '../segments/HKIPZ.js';
 import {
 	ACCOUNT,
@@ -148,11 +149,6 @@ describe('instant payments (HKIPZ)', () => {
 		expect(sentOrders().flat()).not.toContain('HKCCS');
 	});
 
-	it('refuses a collective instant payment', async () => {
-		await expect(client.transfer(ACCOUNT, [TRANSFER], { instant: true })).rejects.toThrow(/HKIPM/);
-		expect(bank.sent).toHaveLength(0);
-	});
-
 	it('takes an instant document only as HKIPZ, and HKIPZ only with one', async () => {
 		const instant = pain001([PAYEES[0]], { debtor: DEBTOR_IBAN, instant: true });
 		const standard = pain001([PAYEES[0]], { debtor: DEBTOR_IBAN });
@@ -172,5 +168,144 @@ describe('instant payments (HKIPZ)', () => {
 		});
 		expect(response).toMatchObject({ success: true });
 		expect(bank.sent[1].findSegment<HKIPZSegment>('HKIPZ')?.sepaPainMessage).toBe(instant);
+	});
+});
+
+describe('collective instant payments (HKIPM)', () => {
+	let config: FinTSConfig;
+	let client: FinTSClient;
+	const URN = 'urn:iso:std:iso:20022:tech:xsd:pain.001.001.09';
+	const TRANSFERS = PAYEES.slice(0, 2).map((payee) => ({
+		name: payee.name,
+		iban: payee.iban,
+		amount: 0.01,
+		purpose: 'Honorar November',
+		endToEndId: payee.endToEndId,
+	}));
+
+	beforeEach(() => {
+		bank.responses = [];
+		bank.sent = [];
+		bank.orderMessageId = '';
+		const banking = createBankingInformation();
+		banking.bpd?.allowedTransactions.push({
+			transId: 'HKIPM',
+			versions: [1],
+			tanRequired: false,
+			// HIIPMS v1 as an Atruvia bank sends it
+			params: {
+				maxTransfers: 2,
+				sumRequired: true,
+				unnamed: '',
+				supportedSepaFormats: ['sepade:xsd:pain.001.001.09.xsd', URN],
+			},
+		});
+		banking.upd?.bankAccounts[0].allowedTransactions?.push({ transId: 'HKIPM', numSignatures: 1 });
+		config = FinTSConfig.fromBankingInformation('product', '1.0', banking, 'user', 'pin', 946);
+		client = new FinTSClient(config);
+	});
+
+	const bpd = () => config.bankingInformation.bpd;
+
+	it('follows the BPD and the UPD as for HKCCM', () => {
+		expect(client.canTransfer(undefined, 'HKIPM')).toBe(true);
+		expect(client.canTransfer(ACCOUNT, 'HKIPM')).toBe(true);
+		expect(client.canTransfer('9876543210', 'HKIPM')).toBe(false);
+		const banking = bpd();
+		if (banking) {
+			banking.allowedTransactions = banking.allowedTransactions.filter(
+				(t) => t.transId !== 'HKIPM',
+			);
+		}
+		expect(client.canTransfer(undefined, 'HKIPM')).toBe(false);
+		expect(client.getTransferParameters('HKIPM')).toBeUndefined();
+	});
+
+	it('reads HIIPMS, its formats, and the payee check limit of HIVPPS', () => {
+		expect(client.getTransferParameters('HKIPM')).toEqual({
+			kind: 'HKIPM',
+			versions: [1],
+			tanRequired: false,
+			vopRequired: false,
+			maxTransfers: 2,
+			sumRequired: true,
+			formats: ['sepade:xsd:pain.001.001.09.xsd', URN],
+			maxCheckedTransfers: undefined,
+		});
+
+		const hkvpp = bpd()?.allowedTransactions.find((t) => t.transId === 'HKVPP');
+		if (hkvpp) {
+			hkvpp.params = {
+				...(hkvpp.params as HIVPPSParameter),
+				maxOptInTransactions: 50,
+				vopRequiredTransactions: ['HKCCS', 'HKIPM'],
+			};
+		}
+		expect(client.getTransferParameters('HKIPM')).toMatchObject({
+			vopRequired: true,
+			maxCheckedTransfers: 50,
+		});
+	});
+
+	it('takes the formats of HISPAS where HIIPMS lists none', () => {
+		const hkipm = bpd()?.allowedTransactions.find((t) => t.transId === 'HKIPM');
+		if (hkipm) hkipm.params = { maxTransfers: 2, sumRequired: true };
+		expect(client.getTransferParameters('HKIPM')?.formats).toEqual([URN]);
+	});
+
+	it('sends several instant transfers as one HKIPM: the sum, no single bookings, marked INST', async () => {
+		bank.responses.push(initOk(), answer(OK, hirms(3, '0020::Auftrag ausgefuehrt.')), endOk());
+
+		const response = await client.transfer(ACCOUNT, TRANSFERS, { instant: true });
+
+		expect(sentOrders()).toEqual([['HKIDN', 'HKVVB', 'HKTAN'], ['HKIPM'], ['HKEND']]);
+		const order = bank.sent[1].findSegment<HKIPMSegment>('HKIPM');
+		expect(order?.sum).toEqual({ value: 0.02, currency: 'EUR' });
+		expect(order).not.toHaveProperty('singleBookings');
+		expect(order?.sepaPainMessage).toContain('<LclInstrm><Cd>INST</Cd></LclInstrm>');
+		expect(order?.sepaPainMessage.match(/<CdtTrfTxInf>/g)).toHaveLength(2);
+		expect(response).toMatchObject({ success: true, outcomeUncertain: false });
+		expect(response).not.toHaveProperty('instantStatus');
+	});
+
+	it('checks the bank’s limits and refuses single bookings before anything is sent', async () => {
+		await expect(
+			client.transfer(ACCOUNT, [...TRANSFERS, { ...TRANSFERS[0], endToEndId: 'E2E-3' }], {
+				instant: true,
+			}),
+		).rejects.toThrow(/at most 2 transfers in one HKIPM/);
+		await expect(
+			client.transfer(ACCOUNT, TRANSFERS, { instant: true, singleBookings: true }),
+		).rejects.toThrow(/HKIPM has no single bookings/);
+		expect(bank.sent).toHaveLength(0);
+	});
+
+	it('takes an INST pain.001 as HKIPM, and only that', async () => {
+		const instant = pain001(PAYEES.slice(0, 2), { debtor: DEBTOR_IBAN, instant: true });
+		const standard = pain001(PAYEES.slice(0, 2), { debtor: DEBTOR_IBAN });
+
+		await expect(
+			client.sendTransferOrder(ACCOUNT, { kind: 'HKIPM', painMessage: standard }),
+		).rejects.toThrow(/marked as instant/);
+		expect(bank.sent).toHaveLength(0);
+
+		bank.responses.push(initOk(), answer(OK, hirms(3, '0020::Auftrag ausgefuehrt.')), endOk());
+		const response = await client.sendTransferOrder(ACCOUNT, {
+			kind: 'HKIPM',
+			painMessage: instant,
+		});
+
+		expect(response).toMatchObject({ success: true });
+		expect(bank.sent[1].findSegment<HKIPMSegment>('HKIPM')?.sepaPainMessage).toBe(instant);
+	});
+
+	it('asks no status for a receipt (0010) of HKIPM: uncertain for the receipt', async () => {
+		bank.responses.push(initOk(), answer(OK, hirms(3, '0010::Auftrag in Ausfuehrung.')), endOk());
+
+		const response = await client.transfer(ACCOUNT, TRANSFERS, { instant: true });
+
+		expect(sentOrders()).toEqual([['HKIDN', 'HKVVB', 'HKTAN'], ['HKIPM'], ['HKEND']]);
+		expect(response).toMatchObject({ success: false, outcomeUncertain: true });
+		expect(response.failureReason).toMatch(/received the transfer \(0010\)/);
 	});
 });
